@@ -362,6 +362,7 @@ class DiminaActivity : ComponentActivity() {
     // 主动向 WebView 注入 JS 探测当前聚焦元素的实时 bottom(见 probeFocusedElementBottom)。
     private var lastKeyboardHeight = 0
     private var lastProbeAtMs = 0L
+    private val uiHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var preserveMiniAppOnDestroy = false
     private var pageResourcesReleased = false
 
@@ -402,7 +403,15 @@ class DiminaActivity : ComponentActivity() {
         // CSS 像素转换为物理像素
         adjustBottom = bottom * density
         // 键盘高度未变化时 insets 不会再派发,这里必须立即应用(2026-11-28)
-        runOnUiThread { withWebView { applyWebViewAdjust(it) } }
+        runOnUiThread {
+            withWebView { applyWebViewAdjust(it) }
+            // JS 上报只按聚焦元素算;70ms 后强制探测一次,按整条 fixed bar 精修
+            // (否则 focusin 的元素级值会覆盖探测的整条 bar 值,bar 下半截仍被键盘盖住)
+            uiHandler.postDelayed({
+                if (destroyedByHost || isFinishing) return@postDelayed
+                withWebView { probeFocusedElementBottom(it, force = true) }
+            }, 70)
+        }
     }
 
     private fun applyWebViewAdjust(webView: WebView) {
@@ -419,16 +428,23 @@ class DiminaActivity : ComponentActivity() {
     /**
      * 键盘弹出时主动探测页面当前聚焦元素的 bottom。
      * 覆盖「已聚焦输入框再次点击/键盘开着换焦点」等 focusin 不触发、adjustPosition 不上报的场景。
+     * v2(2026-11-28):聚焦元素在 position:fixed/sticky 容器(如创作中心修稿条:输入框+上一镜/下一镜
+     * 按钮同条)内时,按整条 bar 的底边算,平移后整条 bar 浮在键盘上方;流式内容仍按元素自身算。
      */
-    private fun probeFocusedElementBottom(webView: WebView) {
+    private fun probeFocusedElementBottom(webView: WebView, force: Boolean = false) {
         val now = android.os.SystemClock.elapsedRealtime()
-        if (now - lastProbeAtMs < 60) return
+        if (!force && now - lastProbeAtMs < 60) return
         lastProbeAtMs = now
         webView.evaluateJavascript(
-            "(function(){var el=document.activeElement;if(!el)return 'null';" +
+            "(function(){" +
+                "var el=document.activeElement;if(!el)return 'null';" +
                 "var t=el.tagName;if(t!=='INPUT'&&t!=='TEXTAREA')return 'null';" +
-                "var r=el.getBoundingClientRect();var vv=window.visualViewport;" +
-                "var vh=vv?vv.height:window.innerHeight;return String(vh-r.bottom-r.height);})()"
+                "var bar=null,n=el;" +
+                "while(n&&n!==document.body){var p=getComputedStyle(n).position;" +
+                "if(p==='fixed'||p==='sticky'){bar=n;break;}n=n.parentElement;}" +
+                "var r=(bar||el).getBoundingClientRect();var vv=window.visualViewport;" +
+                "var vh=vv?vv.height:window.innerHeight;" +
+                "return bar?String(vh-r.bottom):String(vh-r.bottom-r.height);})()"
         ) { value ->
             val bottom = value?.trim('"', ' ')?.toDoubleOrNull() ?: return@evaluateJavascript
             adjustViewPosition(bottom)
