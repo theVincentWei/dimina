@@ -38,10 +38,10 @@ class KeyboardApi : BaseApiHandler() {
             }
 
             ADJUST_POSITION -> {
+                // bottom 可为负(固定底部输入条自身高度大于其下方空间)——一律上报,
+                // 是否平移由 DiminaActivity.applyWebViewAdjust 按键盘高度裁决(2026-11-28)
                 val bottom = params.optDouble("bottom", 0.0)
-                if (bottom > 0) {
-                    activity.adjustViewPosition(bottom)
-                }
+                activity.adjustViewPosition(bottom)
                 NoneResult()
             }
 

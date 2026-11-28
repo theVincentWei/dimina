@@ -353,6 +353,15 @@ class DiminaActivity : ComponentActivity() {
     }
     
     private var adjustBottom = 0.0
+    // 键盘避让状态(2026-11-28 修「键盘遮挡输入框」):
+    // 上游只在 insets 回调里应用平移,以下场景永远不平移——
+    // ① 键盘开着时再聚焦同一/另一输入框(focusin 有报但键盘高度没变,insets 不再派发);
+    // ② 输入框仍持 DOM 焦点、键盘被收起后再点它(无 focusin,adjustPosition 根本不发);
+    // ③ 固定底部输入条 bottom ≤ 0 被 KeyboardApi 直接丢弃。
+    // 对策:缓存最后已知键盘高度;adjustPosition 一到就立即应用;键盘每次弹出时
+    // 主动向 WebView 注入 JS 探测当前聚焦元素的实时 bottom(见 probeFocusedElementBottom)。
+    private var lastKeyboardHeight = 0
+    private var lastProbeAtMs = 0L
     private var preserveMiniAppOnDestroy = false
     private var pageResourcesReleased = false
 
@@ -385,13 +394,45 @@ class DiminaActivity : ComponentActivity() {
 
     /**
      * 调整WebView的位置以适应键盘
-     * @param bottom 元素到屏幕底部的距离，单位为像素
+     * @param bottom 元素到屏幕底部的距离，单位为像素(可为负:固定底部元素自身高于底部空间)
      */
     fun adjustViewPosition(bottom: Double) {
         // 获取设备像素比率（density）
         val density = Resources.getSystem().displayMetrics.density
         // CSS 像素转换为物理像素
         adjustBottom = bottom * density
+        // 键盘高度未变化时 insets 不会再派发,这里必须立即应用(2026-11-28)
+        runOnUiThread { withWebView { applyWebViewAdjust(it) } }
+    }
+
+    private fun applyWebViewAdjust(webView: WebView) {
+        if (lastKeyboardHeight > 0 && adjustBottom < lastKeyboardHeight) {
+            val translationY = adjustBottom - lastKeyboardHeight
+            webView.translationY = translationY.toFloat()
+            LogUtils.d(tag, "调整WebView位置: translationY=$translationY, bottom=$adjustBottom, keyboardHeight=$lastKeyboardHeight")
+        } else {
+            if (adjustBottom >= lastKeyboardHeight) adjustBottom = 0.0
+            webView.translationY = 0f
+        }
+    }
+
+    /**
+     * 键盘弹出时主动探测页面当前聚焦元素的 bottom。
+     * 覆盖「已聚焦输入框再次点击/键盘开着换焦点」等 focusin 不触发、adjustPosition 不上报的场景。
+     */
+    private fun probeFocusedElementBottom(webView: WebView) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastProbeAtMs < 60) return
+        lastProbeAtMs = now
+        webView.evaluateJavascript(
+            "(function(){var el=document.activeElement;if(!el)return 'null';" +
+                "var t=el.tagName;if(t!=='INPUT'&&t!=='TEXTAREA')return 'null';" +
+                "var r=el.getBoundingClientRect();var vv=window.visualViewport;" +
+                "var vh=vv?vv.height:window.innerHeight;return String(vh-r.bottom-r.height);})()"
+        ) { value ->
+            val bottom = value?.trim('"', ' ')?.toDoubleOrNull() ?: return@evaluateJavascript
+            adjustViewPosition(bottom)
+        }
     }
 
     fun handleChooseMedia(
@@ -583,12 +624,14 @@ class DiminaActivity : ComponentActivity() {
         // 设置键盘监听
         getSoftKeyboardHeight(window.decorView.rootView) { keyBoardHeight ->
             withWebView { webView ->
-                if (adjustBottom > 0 && adjustBottom < keyBoardHeight) {
-                    val translationY = adjustBottom - keyBoardHeight
-                    webView.translationY = translationY.toFloat()
-                    LogUtils.d(tag, "调整WebView位置: translationY=$translationY, bottom=$adjustBottom, keyboardHeight=$keyBoardHeight")
+                if (keyBoardHeight > 0) {
+                    lastKeyboardHeight = keyBoardHeight
+                    // 键盘弹出即探测聚焦元素实时位置(修复已聚焦/换焦点场景不平移)
+                    probeFocusedElementBottom(webView)
+                    applyWebViewAdjust(webView)
                 } else {
                     adjustBottom = 0.0
+                    lastKeyboardHeight = 0
                     webView.translationY = 0f
                 }
             }
