@@ -2153,9 +2153,10 @@ class DiminaActivity : ComponentActivity() {
                     if (shellReady.value && showNavigationBar.value) {
                         CenterAlignedTopAppBar(
                             title = {
-                                Text(
+                                // 放不下时原生跑马灯(滚→停→循环),放得下原样静态;全名由小程序直接传入
+                                MarqueeTitleText(
                                     text = navigationBarTitle.value,
-                                    style = TextStyle(fontSize = 20.sp, fontWeight = FontWeight.Bold, color = navigationBarTextColor.value)
+                                    color = navigationBarTextColor.value,
                                 )
                             },
                             colors = TopAppBarDefaults.topAppBarColors(
