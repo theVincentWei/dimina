@@ -1,5 +1,7 @@
 package com.didi.dimina.ui.view
 
+import com.didi.dimina.ui.view.nativecomponent.NativeCameraComponent
+import com.didi.dimina.ui.view.nativecomponent.NativeComponent
 import com.didi.dimina.ui.view.nativecomponent.NativeComponentBackend
 import com.didi.dimina.ui.view.nativecomponent.NativeComponentBackends
 import com.didi.dimina.ui.view.nativecomponent.NativeComponentBackendContext
@@ -258,8 +260,44 @@ class NativeComponentHost(
             COVER_IMAGE_TYPE -> NativeCoverImageComponent(id)
             WEB_VIEW_TYPE -> NativeWebViewComponent(id)
             VIDEO_TYPE -> NativeVideoComponent(id)
+            NativeCameraComponent.CAMERA_TYPE ->
+                NativeCameraComponent(activity, id, backend, ::sendEvent)
             else -> error("Unsupported native component type: $type")
         }
+    }
+
+    /**
+     * CameraContext API（takePhoto/zoom）路由：按 cameraId 找组件，缺省取当前页
+     * 第一个 camera（微信 CameraContext 绑定页面内 camera 的语义）。在 UI 线程执行，
+     * 结果以 Result 回调（成功=契约数据，失败=原因）。
+     */
+    fun handleCameraApi(apiName: String, params: JSONObject, respond: (Result<JSONObject>) -> Unit): Boolean {
+        if (cleared) return false
+        activity.runOnUiThread {
+            if (cleared) {
+                respond(Result.failure(IllegalStateException("mini program page destroyed")))
+                return@runOnUiThread
+            }
+            val cameraId = params.optString("cameraId")
+            val component = (cameraId.takeIf { it.isNotEmpty() }?.let { components[it] }
+                ?: components.values.firstOrNull { it.type == NativeCameraComponent.CAMERA_TYPE })
+                as? NativeCameraComponent
+            if (component == null) {
+                respond(Result.failure(IllegalStateException("camera not found")))
+                return@runOnUiThread
+            }
+            when (apiName) {
+                "takePhoto" -> component.takePhoto(params.optString("quality", "high"), respond)
+                "zoom" -> component.zoom(params.optDouble("zoom", 1.0), respond)
+                else -> respond(Result.failure(IllegalStateException("unsupported camera api")))
+            }
+        }
+        return true
+    }
+
+    /** attach 检测模式按 id 查当前页 camera 组件（主线程外只读映射，主线程使用）。 */
+    fun findCameraComponent(cameraId: String): NativeCameraComponent? {
+        return components[cameraId] as? NativeCameraComponent
     }
 
     private fun sendEvent(eventName: String, body: JSONObject) {
@@ -268,14 +306,6 @@ class NativeComponentHost(
             put("body", body)
         }
         webView.post { webView.postMessage(message.toString()) }
-    }
-
-    private interface NativeComponent {
-        val type: String
-        val view: View
-        fun update(params: JSONObject)
-        fun onVisibilityChanged(visible: Boolean) = Unit
-        fun release()
     }
 
     private abstract inner class BaseNativeComponent(
@@ -982,7 +1012,8 @@ class NativeComponentHost(
         private const val ABOUT_BLANK_URL = "about:blank"
         private const val TIME_UPDATE_INTERVAL_MS = 250L
         private const val FIRST_FRAME_SEEK_MS = 1
-        private val SUPPORTED_TYPES = NativeWebViewPolicy.supportedComponentTypes + "native/map"
+        private val SUPPORTED_TYPES = NativeWebViewPolicy.supportedComponentTypes +
+            "native/map" + NativeCameraComponent.CAMERA_TYPE
     }
 
     private fun pxToSp(px: Float): Float {

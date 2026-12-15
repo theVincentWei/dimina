@@ -1,0 +1,619 @@
+package com.didi.dimina.ui.view.nativecomponent
+
+import android.annotation.SuppressLint
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.util.Size
+import android.view.Gravity
+import android.view.Surface
+import android.widget.FrameLayout
+import androidx.annotation.MainThread
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.Preview
+import androidx.camera.core.ZoomState
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.core.content.ContextCompat
+import androidx.exifinterface.media.ExifInterface
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.Observer
+import com.didi.dimina.common.LogUtils
+import com.didi.dimina.common.PathUtils
+import com.didi.dimina.ui.container.DiminaActivity
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.roundToInt
+
+/**
+ * `<camera>` 组件：CameraX 预览的同层渲染实现。
+ *
+ * presentation 交给页面 backend（WebViewUnderlayBackend 垫层合成，PreviewView 用
+ * COMPATIBLE 模式即 TextureView 载体，与垫层/开洞合成兼容）；组件自身负责相机
+ * 装配、运行时权限（scope.camera，拒绝回 binderror）、事件回传与 takePhoto/zoom。
+ *
+ * 事件（经宿主 sendEvent → WebView postMessage → fe 按 msg.id 过滤）：
+ *   bindinitdone {id, maxZoom}  相机绑定成功（maxZoom 来自 ZoomState，兜底 1）
+ *   binderror   {id, errMsg}    权限拒绝 / 相机初始化失败
+ *   bindstop    {id}            相机停止（页面不可见或切后台）
+ *
+ * ImageAnalysis 常驻绑定（默认 no-op analyzer），为 dsh-objdetect 的 attach 检测
+ * 模式预留挂点：[attachStreamAnalyzer] / [detachStreamAnalyzer]。组件销毁经
+ * [onReleased] 通知外部（objdetect 会话）自动解绑，组件不反向依赖 ext 包。
+ */
+@SuppressLint("ViewConstructor")
+@MainThread
+class NativeCameraComponent(
+    private val activity: DiminaActivity,
+    val id: String,
+    private val backend: NativeComponentBackend,
+    private val sendEvent: (eventName: String, body: JSONObject) -> Unit,
+) : FrameLayout(activity), NativeComponent, DefaultLifecycleObserver {
+
+    override val type = CAMERA_TYPE
+    override val view: android.view.View get() = this
+
+    /** 组件销毁时回调（attach 检测会话借此自动解绑）。主线程触发。 */
+    var onReleased: (() -> Unit)? = null
+
+    private val previewView = PreviewView(activity).apply {
+        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        scaleType = PreviewView.ScaleType.FILL_CENTER
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mainExecutor: Executor by lazy { ContextCompat.getMainExecutor(context) }
+    private val analysisExecutor = Executors.newSingleThreadExecutor()
+    private val photoExecutor = Executors.newSingleThreadExecutor()
+
+    private var cameraProvider: ProcessCameraProvider? = null
+    private var camera: Camera? = null
+    private var activePreview: Preview? = null
+    private var activeAnalysis: ImageAnalysis? = null
+    private var activeCapture: ImageCapture? = null
+
+    /** no-op analyzer：ImageAnalysis 常驻绑定的占位，attach 模式会替换成检测器。 */
+    private val idleAnalyzer = ImageAnalysis.Analyzer { imageProxy -> imageProxy.close() }
+    private var attachedAnalyzer: ImageAnalysis.Analyzer? = null
+
+    // 组件参数（与 fe Camera.vue getNativeParams() 对齐）
+    private var devicePosition = "back"
+    private var resolution = "medium"
+    private var flash = "auto"
+
+    private var permissionRequested = false
+    private var permissionGranted = false
+    private var permissionDenied = false
+    private var bindStarted = false
+    private var bindRetried = false
+    private var presented = false
+    private var boundOnce = false
+    private var stopped = true
+    private var released = false
+    private var initReported = false
+    private var maxZoomRatio = 1.0
+    private val permissionRequestCode: Int = acquirePermissionRequestCode()
+
+    private val zoomStateObserver = Observer<ZoomState> { state ->
+        maxZoomRatio = state.maxZoomRatio.toDouble().coerceAtLeast(1.0)
+        reportInitIfNeeded()
+    }
+
+    init {
+        setBackgroundColor(android.graphics.Color.BLACK)
+        addView(
+            previewView,
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER),
+        )
+        activity.lifecycle.addObserver(this)
+        ensurePermission()
+    }
+
+    // ------------------------------------------------------------------
+    // NativeComponent
+    // ------------------------------------------------------------------
+
+    override fun update(params: JSONObject) {
+        if (released) return
+        NativeComponentLayout.from(params)?.let { backend.updateLayout(id, it) }
+
+        previewView.scaleType = if (params.optBoolean("centerCrop", true)) {
+            PreviewView.ScaleType.FILL_CENTER
+        } else {
+            PreviewView.ScaleType.FIT_CENTER
+        }
+
+        val nextPosition = params.optString("devicePosition", devicePosition)
+            .takeIf { it == "front" || it == "back" } ?: devicePosition
+        val nextResolution = params.optString("resolution", resolution)
+            .takeIf { it in RESOLUTION_LEVELS } ?: resolution
+        val nextFlash = params.optString("flash", flash)
+
+        var needsRebind = false
+        if (nextPosition != devicePosition) {
+            devicePosition = nextPosition
+            needsRebind = true
+        }
+        if (nextResolution != resolution) {
+            resolution = nextResolution
+            needsRebind = true
+        }
+        val flashChanged = nextFlash != flash
+        flash = nextFlash
+
+        if (needsRebind && boundOnce) {
+            // 相机选择器/分辨率变化：重建用例重新绑定，已挂的检测分析器随之恢复。
+            restartBinding()
+        } else if (flashChanged && camera != null) {
+            applyFlash()
+        }
+    }
+
+    override fun onVisibilityChanged(visible: Boolean) {
+        if (released) return
+        presented = visible
+        syncLifecycle()
+    }
+
+    override fun onResume(owner: LifecycleOwner) {
+        syncLifecycle()
+    }
+
+    override fun onPause(owner: LifecycleOwner) {
+        syncLifecycle()
+    }
+
+    override fun release() {
+        if (released) return
+        released = true
+        activity.lifecycle.removeObserver(this)
+        permissionRequests.remove(permissionRequestCode)
+        unbindCamera(sendStop = false)
+        cameraProvider = null
+        analysisExecutor.shutdown()
+        photoExecutor.shutdown()
+        removeAllViews()
+        onReleased?.invoke()
+        onReleased = null
+    }
+
+    // ------------------------------------------------------------------
+    // 权限（scope.camera 运行时申请，拒绝回 binderror；参考 ObjDetectActivity）
+    // ------------------------------------------------------------------
+
+    private fun ensurePermission() {
+        if (permissionGranted || permissionDenied || permissionRequested) return
+        permissionRequested = true
+        if (
+            ContextCompat.checkSelfPermission(context, CAMERA_PERMISSION)
+            == PackageManager.PERMISSION_GRANTED
+        ) {
+            permissionRequested = false
+            onPermissionResult(granted = true)
+        } else {
+            permissionRequests[permissionRequestCode] = this
+            androidx.core.app.ActivityCompat.requestPermissions(
+                activity,
+                arrayOf(CAMERA_PERMISSION),
+                permissionRequestCode,
+            )
+        }
+    }
+
+    private fun onPermissionResult(granted: Boolean) {
+        permissionRequested = false
+        if (released) return
+        if (granted) {
+            permissionGranted = true
+            syncLifecycle()
+        } else {
+            permissionDenied = true
+            reportError("camera permission denied")
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 相机装配（可见性 × 生命周期 × 权限三条件收敛）
+    // ------------------------------------------------------------------
+
+    private fun syncLifecycle() {
+        if (released) return
+        val shouldRun = presented
+            && permissionGranted
+            && activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
+        if (shouldRun) ensureBound() else unbindCamera(sendStop = true)
+    }
+
+    private fun ensureBound() {
+        if (bindStarted || camera != null) return
+        bindStarted = true
+        val future = ProcessCameraProvider.getInstance(context.applicationContext)
+        future.addListener({
+            if (released || !presented || !permissionGranted) {
+                bindStarted = false
+                return@addListener
+            }
+            try {
+                val provider = future.get()
+                cameraProvider = provider
+                val rotation = displayRotation()
+                val preview = buildPreview().also { it.targetRotation = rotation }
+                val analysis = buildAnalysis().also {
+                    // attach 检测会话挂过的分析器随重建恢复；否则回到 no-op 占位。
+                    it.setAnalyzer(analysisExecutor, attachedAnalyzer ?: idleAnalyzer)
+                    it.targetRotation = rotation
+                }
+                val capture = buildCapture().also { it.targetRotation = rotation }
+
+                provider.unbindAll()
+                val selector = if (devicePosition == "front") {
+                    CameraSelector.DEFAULT_FRONT_CAMERA
+                } else {
+                    CameraSelector.DEFAULT_BACK_CAMERA
+                }
+                val bound = provider.bindToLifecycle(activity, selector, preview, analysis, capture)
+                camera = bound
+                activePreview = preview
+                activeAnalysis = analysis
+                activeCapture = capture
+                stopped = false
+                bindStarted = false
+                bindRetried = false
+                boundOnce = true
+                bound.cameraInfo.zoomState?.observe(activity, zoomStateObserver)
+                applyFlash()
+                reportInitIfNeeded()
+                // ZoomState 是异步流：个别设备首值迟滞，兜底补发 initdone。
+                mainHandler.postDelayed({ reportInitIfNeeded(force = true) }, INIT_FALLBACK_MS)
+            } catch (e: Exception) {
+                bindStarted = false
+                LogUtils.e(TAG, "bind camera failed: ${e.message}")
+                // 首绑失败重试一次（CameraX 初始化竞态/设备慢启动），仍失败才回 binderror。
+                if (!bindRetried) {
+                    bindRetried = true
+                    mainHandler.postDelayed({ if (!released) ensureBound() }, BIND_RETRY_DELAY_MS)
+                } else {
+                    reportError("camera init failed: ${e.message ?: "unknown"}")
+                }
+            }
+        }, mainExecutor)
+    }
+
+    private fun restartBinding() {
+        if (released) return
+        unbindCamera(sendStop = true)
+        ensureBound()
+    }
+
+    private fun unbindCamera(sendStop: Boolean) {
+        val hadStream = !stopped
+        mainHandler.removeCallbacksAndMessages(null)
+        camera?.cameraInfo?.zoomState?.removeObserver(zoomStateObserver)
+        camera = null
+        activePreview = null
+        activeAnalysis = null
+        activeCapture = null
+        initReported = false
+        bindStarted = false
+        try {
+            cameraProvider?.unbindAll()
+        } catch (e: Exception) {
+            LogUtils.e(TAG, "unbind camera failed: ${e.message}")
+        }
+        if (sendStop && hadStream && boundOnce) {
+            stopped = true
+            sendEvent(BIND_STOP, baseBody())
+        }
+    }
+
+    private fun applyFlash() {
+        val bound = camera ?: return
+        when (flash) {
+            "torch" -> {
+                bound.cameraControl.enableTorch(true)
+                activeCapture?.flashMode = ImageCapture.FLASH_MODE_OFF
+            }
+            "on" -> {
+                bound.cameraControl.enableTorch(false)
+                activeCapture?.flashMode = ImageCapture.FLASH_MODE_ON
+            }
+            "off" -> {
+                bound.cameraControl.enableTorch(false)
+                activeCapture?.flashMode = ImageCapture.FLASH_MODE_OFF
+            }
+            else -> {
+                bound.cameraControl.enableTorch(false)
+                activeCapture?.flashMode = ImageCapture.FLASH_MODE_AUTO
+            }
+        }
+    }
+
+    private fun buildPreview(): Preview = Preview.Builder().build().also {
+        it.setSurfaceProvider(previewView.surfaceProvider)
+    }
+
+    private fun buildAnalysis(): ImageAnalysis = ImageAnalysis.Builder()
+        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+        .build()
+
+    private fun buildCapture(): ImageCapture = ImageCapture.Builder()
+        .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+        .setResolutionSelector(resolutionSelector())
+        .build()
+
+    private fun resolutionSelector(): ResolutionSelector {
+        val target = when (resolution) {
+            "low" -> Size(640, 480)
+            "high" -> Size(1920, 1080)
+            else -> Size(1280, 720)
+        }
+        return ResolutionSelector.Builder()
+            .setResolutionStrategy(
+                ResolutionStrategy(
+                    target,
+                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER,
+                ),
+            )
+            .build()
+    }
+
+    private fun displayRotation(): Int {
+        return if (Build.VERSION.SDK_INT >= 30) {
+            activity.display?.rotation ?: Surface.ROTATION_0
+        } else {
+            @Suppress("DEPRECATION")
+            activity.windowManager.defaultDisplay.rotation
+        }
+    }
+
+    private fun reportInitIfNeeded(force: Boolean = false) {
+        if (released || initReported) return
+        if (!force && camera == null) return
+        initReported = true
+        sendEvent(BIND_INIT_DONE, baseBody().put("maxZoom", maxZoomRatio))
+    }
+
+    private fun reportError(message: String) {
+        if (released) return
+        LogUtils.e(TAG, "camera[$id] error: $message")
+        sendEvent(BIND_ERROR, baseBody().put("errMsg", "camera:fail $message"))
+    }
+
+    private fun baseBody(): JSONObject = JSONObject().put("id", id)
+
+    // ------------------------------------------------------------------
+    // attach 检测挂点（dsh-objdetect attach 模式复用常驻 ImageAnalysis）
+    // ------------------------------------------------------------------
+
+    /** attach 检测模式关心的运行态：相机已授权且正在出流。 */
+    val isRunning: Boolean
+        get() = !released && permissionGranted && camera != null && !stopped
+
+    fun currentAnalysis(): ImageAnalysis? = activeAnalysis
+
+    /**
+     * 把外部检测器挂到常驻 ImageAnalysis 上。相机未就绪时返回 false（调用方回 fail）。
+     * 重复 attach 以新 analyzer 为准；rebind 后自动恢复。
+     */
+    fun attachStreamAnalyzer(analyzer: ImageAnalysis.Analyzer): Boolean {
+        if (released || !isRunning) return false
+        attachedAnalyzer = analyzer
+        activeAnalysis?.setAnalyzer(analysisExecutor, analyzer)
+        return true
+    }
+
+    fun detachStreamAnalyzer() {
+        if (released) return
+        attachedAnalyzer = null
+        activeAnalysis?.setAnalyzer(analysisExecutor, idleAnalyzer)
+    }
+
+    // ------------------------------------------------------------------
+    // CameraContext API（takePhoto / zoom，经 NativeComponentHost 路由）
+    // ------------------------------------------------------------------
+
+    /**
+     * 拍照落盘到调用方小程序沙盒 temp 根，回调 (tempImagePath, width, height)。
+     * quality: high=原图（保留 EXIF）；normal/low 旋正重编码（85/60，无 EXIF，upright 像素系）。
+     */
+    fun takePhoto(quality: String, callback: (Result<JSONObject>) -> Unit) {
+        if (released) {
+            callback(Result.failure(IllegalStateException("camera released")))
+            return
+        }
+        val capture = activeCapture
+        if (capture == null || camera == null) {
+            callback(Result.failure(IllegalStateException("camera not ready")))
+            return
+        }
+        val tempRoot = try {
+            PathUtils.appTempRoot(context.applicationContext, activity.getMiniProgram()?.appId ?: "")
+        } catch (e: Exception) {
+            null
+        }
+        if (tempRoot == null) {
+            callback(Result.failure(IllegalStateException("cannot resolve mini program sandbox")))
+            return
+        }
+        val outFile = File(tempRoot, "camera_${System.currentTimeMillis()}.jpg")
+        val options = ImageCapture.OutputFileOptions.Builder(outFile).build()
+        capture.takePicture(
+            options,
+            photoExecutor,
+            object : ImageCapture.OnImageSavedCallback {
+                override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                    photoExecutor.execute { deliverPhoto(outFile, quality, callback) }
+                }
+
+                override fun onError(exception: ImageCaptureException) {
+                    LogUtils.e(TAG, "takePhoto failed: ${exception.message}")
+                    outFile.delete()
+                    mainHandler.post {
+                        callback(Result.failure(IllegalStateException("capture failed: ${exception.message ?: "unknown"}")))
+                    }
+                }
+            },
+        )
+    }
+
+    private fun deliverPhoto(file: File, quality: String, callback: (Result<JSONObject>) -> Unit) {
+        try {
+            if (quality != "high") {
+                // normal/low：EXIF 旋正解码后重编码，文件与返回尺寸同为 upright 像素系。
+                val upright = decodeUprightBitmap(file)
+                if (upright != null) {
+                    FileOutputStream(file).use { out ->
+                        upright.second.compress(
+                            Bitmap.CompressFormat.JPEG,
+                            if (quality == "low") PHOTO_JPEG_QUALITY_LOW else PHOTO_JPEG_QUALITY_NORMAL,
+                            out,
+                        )
+                    }
+                    upright.second.recycle()
+                }
+            }
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                file.delete()
+                mainHandler.post { callback(Result.failure(IllegalStateException("photo decode failed"))) }
+                return
+            }
+            val degrees = readExifDegrees(file)
+            val swap = degrees == 90 || degrees == 270
+            val width = if (swap) bounds.outHeight else bounds.outWidth
+            val height = if (swap) bounds.outWidth else bounds.outHeight
+            val result = JSONObject()
+                .put("tempImagePath", PathUtils.pathToVirtual(file))
+                .put("width", width)
+                .put("height", height)
+            mainHandler.post { callback(Result.success(result)) }
+        } catch (e: Exception) {
+            LogUtils.e(TAG, "deliver photo failed: ${e.message}")
+            mainHandler.post { callback(Result.failure(IllegalStateException("photo write failed"))) }
+        }
+    }
+
+    /** setZoomRatio，返回实际值与 maxZoom（对齐微信 res.zoom/maxZoom 语义）。 */
+    fun zoom(requestedZoom: Double, callback: (Result<JSONObject>) -> Unit) {
+        if (released) {
+            callback(Result.failure(IllegalStateException("camera released")))
+            return
+        }
+        val bound = camera
+        if (bound == null) {
+            callback(Result.failure(IllegalStateException("camera not ready")))
+            return
+        }
+        val maxZoom = bound.cameraInfo.zoomState?.value?.maxZoomRatio?.toDouble() ?: 1.0
+        val clamped = requestedZoom.coerceIn(1.0, maxZoom.coerceAtLeast(1.0))
+        bound.cameraControl.setZoomRatio(clamped.toFloat())
+        callback(
+            Result.success(
+                JSONObject().put("zoom", clamped).put("maxZoom", maxZoom),
+            ),
+        )
+    }
+
+    // ------------------------------------------------------------------
+    // helpers
+    // ------------------------------------------------------------------
+
+    private fun decodeUprightBitmap(file: File): Pair<Int, Bitmap>? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val exifDegrees = readExifDegrees(file)
+        val swap = exifDegrees == 90 || exifDegrees == 270
+        val rawWidth = if (swap) bounds.outHeight else bounds.outWidth
+        val rawHeight = if (swap) bounds.outWidth else bounds.outHeight
+        val maxSide = 2048
+        var sample = 1
+        while (maxOf(rawWidth, rawHeight) / sample > maxSide) sample *= 2
+        val options = BitmapFactory.Options().apply { inSampleSize = sample }
+        val raw = BitmapFactory.decodeFile(file.absolutePath, options) ?: return null
+        val bitmap = if (exifDegrees == 0) raw else rotate(raw, exifDegrees)
+        val width = if (swap) bitmap.height else bitmap.width
+        return width to bitmap
+    }
+
+    private fun readExifDegrees(file: File): Int {
+        return try {
+            when (
+                ExifInterface(file.absolutePath).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+            ) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                else -> 0
+            }
+        } catch (e: Exception) {
+            0
+        }
+    }
+
+    private fun rotate(bitmap: Bitmap, degrees: Int): Bitmap {
+        val matrix = android.graphics.Matrix().apply { postRotate(degrees.toFloat()) }
+        val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        if (rotated !== bitmap) bitmap.recycle()
+        return rotated
+    }
+
+    companion object {
+        private const val TAG = "NativeCameraComponent"
+        const val CAMERA_TYPE = "native/camera"
+
+        /** 组件 mount 使用的 Android 权限（与 objdetect live 共用 CAMERA 权限声明）。 */
+        const val CAMERA_PERMISSION = android.Manifest.permission.CAMERA
+
+        const val BIND_INIT_DONE = "bindinitdone"
+        const val BIND_ERROR = "binderror"
+        const val BIND_STOP = "bindstop"
+
+        private const val BIND_RETRY_DELAY_MS = 400L
+        private const val INIT_FALLBACK_MS = 600L
+        private const val PHOTO_JPEG_QUALITY_NORMAL = 85
+        private const val PHOTO_JPEG_QUALITY_LOW = 60
+        private val RESOLUTION_LEVELS = setOf("low", "medium", "high")
+
+        private const val REQUEST_CODE_BASE = 0x0CA3
+        private val requestCodeSeed = AtomicInteger(REQUEST_CODE_BASE)
+        private val permissionRequests = mutableMapOf<Int, NativeCameraComponent>()
+
+        /**
+         * 组件不是 Activity，无法 registerForActivityResult（创建时机在 CREATED 之后），
+         * 走经典 requestPermissions + 请求码分发表；每个组件一个请求码，多 camera 并存
+         * 不串扰。DiminaActivity 在 onRequestPermissionsResult 里转发到
+         * [dispatchPermissionResult]。
+         */
+        private fun acquirePermissionRequestCode(): Int {
+            var code = requestCodeSeed.incrementAndGet() and 0xFFFF
+            while (permissionRequests.containsKey(code)) {
+                code = (code + 1) and 0xFFFF
+            }
+            return code
+        }
+
+        /** 由 DiminaActivity.onRequestPermissionsResult（主线程）转发。 */
+        fun dispatchPermissionResult(requestCode: Int, granted: Boolean) {
+            permissionRequests.remove(requestCode)?.onPermissionResult(granted)
+        }
+    }
+}

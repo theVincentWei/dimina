@@ -159,6 +159,7 @@ import com.didi.dimina.ui.view.VideoCaptureOptions
 import com.didi.dimina.ui.view.NativeComponentHost
 import com.didi.dimina.ui.view.ScanCodeLauncher
 import com.didi.dimina.ui.view.WebViewCacheManager
+import com.didi.dimina.ui.view.nativecomponent.NativeCameraComponent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -1879,6 +1880,34 @@ class DiminaActivity : ComponentActivity() {
 
     fun handleNativeComponentAction(apiName: String, params: JSONObject): Boolean {
         return getNativeComponentHostForBridge(apiBridgeContext)?.handle(apiName, params) ?: false
+    }
+
+    /**
+     * CameraContext API（takePhoto/zoom）路由：按 apiBridgeContext 找调用页 host，
+     * 交给 [NativeComponentHost.handleCameraApi]。找不到页面 host 返回 false。
+     */
+    fun handleCameraApiAction(apiName: String, params: JSONObject, respond: (Result<JSONObject>) -> Unit): Boolean {
+        val host = getNativeComponentHostForBridge(apiBridgeContext) ?: return false
+        return host.handleCameraApi(apiName, params, respond)
+    }
+
+    /** attach 检测模式按 cameraId 查当前页 camera 组件（extBridge 主线程调用）。 */
+    fun findAttachedCameraComponent(cameraId: String): NativeCameraComponent? {
+        return getNativeComponentHostForBridge(apiBridgeContext)?.findCameraComponent(cameraId)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        // <camera> 组件走经典 requestPermissions（组件晚于 CREATED 创建，
+        // 用不了 registerForActivityResult），结果在这里按请求码转发。
+        NativeCameraComponent.dispatchPermissionResult(
+            requestCode,
+            grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED,
+        )
     }
 
     fun dispatchNativeComponentTouch(params: JSONObject, sourceBridge: Bridge? = null): Boolean {
