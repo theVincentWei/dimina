@@ -358,4 +358,47 @@ class NativeCameraComponentTest {
             }
         }
     }
+
+    /**
+     * dshObjDetect 契约（发版小程序 v1.1.0 boxmap.js 按「检测帧像素 → cover 映射」
+     * 换算）：流帧 box 一律检测帧像素坐标，与 photo/live success 回执同像素系。
+     * 回归锁定：曾误改为 0-1 归一化，导致小程序检测框缩成左上角一个点。
+     */
+    @Test
+    fun streamFrameBoxesAreFramePixelCoordinates() {
+        val obj = com.google.mlkit.vision.objects.DetectedObject(
+            android.graphics.Rect(120, 80, 640, 720),
+            7,
+            listOf(com.google.mlkit.vision.objects.DetectedObject.Label("Food", 0.87f, 2)),
+        )
+        val json = ObjDetectSession.detectedObjectJson(obj, ordinal = 1, box = null)
+        val box = json.optJSONArray("box")
+        assertNotNull("box required", box)
+        assertEquals(120.0, box!!.getDouble(0), 1e-6)
+        assertEquals(80.0, box.getDouble(1), 1e-6)
+        assertEquals(640.0, box.getDouble(2), 1e-6)
+        assertEquals(720.0, box.getDouble(3), 1e-6)
+        assertEquals("Food", json.optString("label"))
+        assertEquals(7, json.optInt("id"))
+
+        // 流帧 payload：box 像素系 + width/height/ts 完整
+        val detections = ObjDetectSession.detectionsJson(listOf(obj), maxResults = 10)
+        assertEquals(120.0, detections.getJSONObject(0).optJSONArray("box")!!.getDouble(0), 1e-6)
+
+        val payloads = CopyOnWriteArrayList<JSONObject>()
+        val latch = CountDownLatch(1)
+        val sink = object : ExtCallback {
+            override fun onSuccess(result: JSONObject) { payloads.add(result); latch.countDown() }
+            override fun onFail(error: JSONObject) {}
+        }
+        val unsubscribe = ObjDetectSession.registerStreamSink(sink)
+        ObjDetectSession.publishStreamFrame(detections, 1080, 1440)
+        assertTrue(latch.await(5, TimeUnit.SECONDS))
+        unsubscribe.run()
+        val payload = payloads.first()
+        assertEquals(1080, payload.optInt("width"))
+        assertEquals(1440, payload.optInt("height"))
+        assertTrue(payload.optLong("ts") > 0)
+        assertEquals(120.0, payload.optJSONArray("detections")!!.getJSONObject(0).optJSONArray("box")!!.getDouble(0), 1e-6)
+    }
 }

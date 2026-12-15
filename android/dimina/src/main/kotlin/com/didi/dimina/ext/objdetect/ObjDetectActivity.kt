@@ -364,9 +364,10 @@ class ObjDetectActivity : ComponentActivity() {
         overlayView.submit(
             objects.map { obj -> MappedBox(mapToView(obj.boundingBox), describeObject(obj)) },
         )
+        // 契约：流帧 box 一律像素系（检测帧像素坐标），与 success 回执一致。
         val normalized = JSONArray()
         for ((index, obj) in objects.take(maxResults).withIndex()) {
-            normalized.put(ObjDetectSession.detectedObjectJson(obj, ordinal = index + 1, box = width to height))
+            normalized.put(ObjDetectSession.detectedObjectJson(obj, ordinal = index + 1, box = null))
         }
         ObjDetectSession.publishStreamFrame(normalized, frameWidth, frameHeight)
     }

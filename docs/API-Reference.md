@@ -889,7 +889,7 @@ wx.extOnBridge({
   event: 'dshObjDetectStream',
   callBack(res) {
     // res = { detections: [{ id, label, labelZh, score, box: [x0,y0,x1,y1] }], width, height, ts }
-    // box 为 0-1 归一化坐标，相对 width × height 的分析帧（upright）
+    // box 为检测帧像素坐标（像素系，与 success 回执一致），相对 width × height 的分析帧
     // 小程序端按 cover 映射换算到预览显示区画框
   },
 })

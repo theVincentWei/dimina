@@ -50,7 +50,8 @@ import java.util.concurrent.Executors
  *     - detach：data `{mode:'detach', cameraId}` → 解绑检测器（幂等）→ success
  *       `{code:0, mode:'detach', cameraId}`。
  *   持续订阅 `event='dshObjDetectStream'`：live 页/attach 会话期间按 500ms 节流推
- *   `{detections:[{...box 为 0-1 归一化相对分析帧}], width, height, ts}`；
+ *   `{detections:[{...box 为检测帧像素坐标 [x0,y0,x1,y1], 与 success 回执同像素系}],
+ *   width, height, ts}`；
  *   extOffBridge 或小程序销毁由框架触发退订（[ApiRegistry] 清理），live 页关闭
  *   即源头停流。
  *
@@ -219,7 +220,7 @@ internal object ObjDetectSession {
         main.post { detachCameraLocked(cameraId) }
     }
 
-    /** attach 会话新的一帧检测结果（主线程回调），归一化后进持续流。 */
+    /** attach 会话新的一帧检测结果（主线程回调），按契约输出检测帧像素坐标进持续流。 */
     private fun onAttachFrame(
         cameraId: String,
         objects: List<DetectedObject>,
@@ -229,7 +230,9 @@ internal object ObjDetectSession {
         val attached = attachedCameras[cameraId] ?: return
         val normalized = JSONArray()
         for ((index, obj) in objects.take(attached.maxResults).withIndex()) {
-            normalized.put(detectedObjectJson(obj, ordinal = index + 1, box = frameWidth to frameHeight))
+            // 契约：流帧 box 一律像素系（检测帧像素坐标），与 photo/live success 回执一致，
+            // 小程序端 boxmap.js 按「检测帧像素 → cover 映射到显示区」换算。
+            normalized.put(detectedObjectJson(obj, ordinal = index + 1, box = null))
         }
         publishStreamFrame(normalized, frameWidth, frameHeight)
     }
@@ -313,7 +316,7 @@ internal object ObjDetectSession {
     }
 
     /**
-     * 新的一帧检测结果（box 已归一化 0-1）；按 500ms 节流推给全部订阅者。
+     * 新的一帧检测结果（box 为检测帧像素坐标）；按 500ms 节流推给全部订阅者。
      * payload 带 width/height（分析帧 upright 尺寸），小程序按 cover 映射画框。
      */
     fun publishStreamFrame(detections: JSONArray, width: Int, height: Int) {
