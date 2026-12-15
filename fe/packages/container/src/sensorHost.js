@@ -15,7 +15,8 @@
  *   原样透给业务回调(api/common 的 storeSettlerPair),所以回执带微信形状的 errMsg。
  *
  * 数据源:
- * - DeviceMotionEvent:accelerationIncludingGravity 直报 m/s² 喂加速度计;
+ * - DeviceMotionEvent:accelerationIncludingGravity 浏览器直报 m/s²,÷9.80665 换算成 g
+ *   (微信单位,2026-12-15 容器三方改定)喂加速度计;
  *   rotationRate 浏览器直报 deg/s,×π/180 换算成 rad/s 喂陀螺仪(微信单位);
  * - DeviceOrientationEvent:webkitCompassHeading 优先,fallback 用 (360-alpha)%360
  *   换算顺时针方位(0-360,正北 0)喂罗盘;alpha/beta/gamma(角度)直报设备方向。
@@ -31,6 +32,8 @@
 const INTERVAL_MS = { game: 20, ui: 60, normal: 200 }
 const DEFAULT_INTERVAL_LABEL = 'normal'
 const DEG_TO_RAD = Math.PI / 180
+// DeviceMotionEvent.accelerationIncludingGravity 规范单位 m/s² → 微信加速度计单位 g
+const MS2_TO_G = 1 / 9.80665
 
 /**
  * 四个通道的 wire 名与通道名。通道名是宿主内部/面板注入用的稳定 key,
@@ -238,9 +241,13 @@ function finiteTriad(value) {
 	return Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z) ? { x, y, z } : null
 }
 
-/** accelerationIncludingGravity 直报 m/s²;字段缺失(部分浏览器)时跳过该帧。 */
+/** accelerationIncludingGravity 直报 m/s²,÷9.80665 换算 g(微信单位);字段缺失(部分浏览器)时跳过该帧。 */
 export function accelerometerPayloadFromEvent(event) {
-	return finiteTriad(event?.accelerationIncludingGravity)
+	const raw = finiteTriad(event?.accelerationIncludingGravity)
+	if (!raw) {
+		return null
+	}
+	return { x: raw.x * MS2_TO_G, y: raw.y * MS2_TO_G, z: raw.z * MS2_TO_G }
 }
 
 /**

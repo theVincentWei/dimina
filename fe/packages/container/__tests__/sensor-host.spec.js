@@ -269,7 +269,10 @@ describe('sensor host DOM 源', () => {
 			rotationRate: { alpha: 180 / Math.PI, beta: 0, gamma: -36 / Math.PI },
 		})
 		const gyro = fired.find(([id]) => id === 'keepG')[1]
-		expect(fired.find(([id]) => id === 'keepA')[1]).toEqual({ x: 0.5, y: -1.25, z: 9.8 })
+		const accel = fired.find(([id]) => id === 'keepA')[1]
+		expect(accel.x).toBeCloseTo(0.5 / 9.80665, 10) // m/s² ÷9.80665 → g
+		expect(accel.y).toBeCloseTo(-1.25 / 9.80665, 10)
+		expect(accel.z).toBeCloseTo(9.8 / 9.80665, 10)
 		expect(gyro.x).toBeCloseTo(1, 5) // deg/s × π/180 → rad/s
 		expect(gyro.y).toBeCloseTo(0, 5)
 		expect(gyro.z).toBeCloseTo(-0.2, 5)
@@ -303,8 +306,8 @@ describe('sensor host DOM 源', () => {
 		setSensorPanelActive(false)
 		expect(dom.attachedCount()).toBeGreaterThan(attachedBefore) // DOM 监听接回
 		dom.dispatch('devicemotion', { accelerationIncludingGravity: { x: 5, y: 0, z: 0 } })
-		// 距上一帧注入不足节流窗口,走尾帧合并,waitFor 等 200ms 尾帧
-		await vi.waitFor(() => expect(fired.some(([, p]) => p.x === 5)).toBe(true))
+		// 距上一帧注入不足节流窗口,走尾帧合并,waitFor 等 200ms 尾帧;5 m/s² → 5/9.80665 g
+		await vi.waitFor(() => expect(fired.some(([, p]) => Math.abs(p.x - 5 / 9.80665) < 1e-10)).toBe(true))
 	})
 
 	it('全部通道停源后摘掉 DOM 监听', () => {
@@ -319,8 +322,11 @@ describe('sensor host DOM 源', () => {
 })
 
 describe('sensor host DOM 事件 → payload 换算', () => {
-	it('accelerationIncludingGravity 直报 m/s²;字段缺失返回 null', () => {
-		expect(accelerometerPayloadFromEvent({ accelerationIncludingGravity: { x: 1, y: 2, z: 3 } })).toEqual({ x: 1, y: 2, z: 3 })
+	it('accelerationIncludingGravity 直报 m/s² ÷9.80665 → g;字段缺失返回 null', () => {
+		const payload = accelerometerPayloadFromEvent({ accelerationIncludingGravity: { x: 1, y: 2, z: 3 } })
+		expect(payload.x).toBeCloseTo(1 / 9.80665, 10)
+		expect(payload.y).toBeCloseTo(2 / 9.80665, 10)
+		expect(payload.z).toBeCloseTo(3 / 9.80665, 10)
 		expect(accelerometerPayloadFromEvent({ accelerationIncludingGravity: null })).toBe(null)
 		expect(accelerometerPayloadFromEvent({})).toBe(null)
 	})

@@ -500,7 +500,7 @@ DMPApp.init(context, { virtualFilePrefix: 'host-file://' })
 - `compressVideo` 的精细编码参数受平台编码器能力约束：Android 和 HarmonyOS 会请求目标码率/分辨率，iOS 依据 `quality`/`resolution` 选择系统导出预设；编码器可能降级参数，但不会用原文件复制冒充压缩结果。
 - `createVideoDecoder` 提供后台逐帧解码、同步 RGBA 取帧、异步控制和 `start` / `stop` / `seek` / `ended` 事件；编码格式受系统解码器限制，三端真机播放仍需验收；Web 需安全上下文、OffscreenCanvas 和 WebCodecs，并在 start 时检查 MP4 编码支持。`bufferchange` 和音轨暂不支持。接入与 libpag 的 Wasm 能力边界见[视频解码说明](./VideoDecoder.md)。
 - 音频接口本轮 service 层已提供 `createInnerAudioContext` / `getRecorderManager` 入口，原生侧目前仅 Android 落地（`InnerAudio.*` / `Recorder.*` wire 通道），iOS / Harmony / Web 待后续轮接入；`RecorderManager` 仅支持 aac / wav 两种格式，`onFrameRecorded` 暂未接入。
-- 传感器四通道（加速度计 / 罗盘 / 陀螺仪 / 设备方向）本轮 service 层提供 16 个入口，wire 契约三方一致：`onXxxChange` 的 `success` 是常驻回调 id（同一函数重复 on 拿同一 id，宿主幂等登记），`offXxxChange` 带 id 摘单个、不带 id 摘全部，`start` 带 `interval`（`game`=20ms / `ui`=60ms / `normal`=200ms）由容器负责节流，`onXxxChange` 隐式激活采样无需先 `start`。数据形状对齐微信：加速度计 `{x,y,z}` m/s²、罗盘 `{direction,accuracy}`（0-360，正北 0）、陀螺仪 `{x,y,z}` rad/s、设备方向 `{alpha,beta,gamma}` 角度。Android 用 SensorManager 落地；Web 容器用 DeviceMotion/DeviceOrientation 真实源实现——**Web 容器提供 `?sensorPanel=1` 调试面板**（URL 参数显式开启，生产构建可用）：右下角抽屉按通道分区，滑杆 / 「摇一摇」/「重力翻转」/ 罗盘拖盘与自动旋转 / 「自动摆动」正弦波动向四个通道注入数值，注入与真实源走同一条回点火链路，面板开启时优先于 DOM 事件源；桌面浏览器无这两类事件时静默降级、API 面照常回执。iOS / Harmony 待后续轮接入。
+- 传感器四通道（加速度计 / 罗盘 / 陀螺仪 / 设备方向）本轮 service 层提供 16 个入口，wire 契约三方一致：`onXxxChange` 的 `success` 是常驻回调 id（同一函数重复 on 拿同一 id，宿主幂等登记），`offXxxChange` 带 id 摘单个、不带 id 摘全部，`start` 带 `interval`（`game`=20ms / `ui`=60ms / `normal`=200ms）由容器负责节流，`onXxxChange` 隐式激活采样无需先 `start`。数据形状对齐微信：加速度计 `{x,y,z}` g（微信官方单位；宿主内部把传感器原生 m/s² 按 9.80665 换算成 g 后上报，静止竖握 y≈+1）、罗盘 `{direction,accuracy}`（0-360，正北 0）、陀螺仪 `{x,y,z}` rad/s、设备方向 `{alpha,beta,gamma}` 角度。Android 用 SensorManager 落地；Web 容器用 DeviceMotion/DeviceOrientation 真实源实现——**Web 容器提供 `?sensorPanel=1` 调试面板**（URL 参数显式开启，生产构建可用）：右下角抽屉按通道分区，滑杆 / 「摇一摇」/「重力翻转」/ 罗盘拖盘与自动旋转 / 「自动摆动」正弦波动向四个通道注入数值，注入与真实源走同一条回点火链路，面板开启时优先于 DOM 事件源；桌面浏览器无这两类事件时静默降级、API 面照常回执。iOS / Harmony 待后续轮接入。
 - 全局 `WXWebAssembly` 提供 libpag 4.5.85 所需的真实 Wasm 执行，包含同步 imports / exports、线性内存扩容、Table 取函数及包内 Brotli 加载；通过 `wx.canIUse('WXWebAssembly')` 检查。iOS 需要系统 JavaScriptCore 支持 ArrayBuffer 分离（iOS 17.4+）。它不属于 `wx` 对象上的方法，支持范围和接入方式见 [WXWebAssembly](./WXWebAssembly.md)。
 - `getUpdateManager` 只负责更新状态通知和重启入口，包下载、校验和动态下发流程请参考[小程序包更新说明](./MiniProgram-Update.md)。
 - `chooseMessageFile` 在 Android、iOS 和 HarmonyOS 上使用系统文件选择器。宿主无法访问微信会话记录，因此 `time` 返回文件修改时间（取不到时为选择时间），不是微信会话发送时间；选中文件会先复制到当前小程序的临时沙箱并返回 `difile://` 路径。
@@ -736,6 +736,100 @@ DMPAppManager.sharedInstance().registerExtModule("UserModule") { event, data, ca
 | `wx.extOffBridge` 调用 | 框架执行取消函数，清除订阅记录               |
 | 重复订阅同一事件        | 框架自动先取消旧订阅，再建立新订阅           |
 | 小程序销毁             | 框架执行所有未取消的订阅的取消函数，防止泄漏  |
+
+### 宿主扩展模块：dshObjDetect（原生摄像头 + AI 物体识别）
+
+容器 SDK 内置扩展模块 `dsh-objdetect`（Android，`com.didi.dimina.ext.objdetect.ObjDetectExtModule`），
+基于 ML Kit bundled 物体检测（不依赖 GMS，国内可用）+ CameraX 提供两种能力：
+**live**（原生全屏实时识别页）与 **photo**（无 UI 单帧识别）。宿主一行注册即启用：
+
+```kotlin
+// Application/Dimina.init 之后（demo 宿主与 dsh-Go DiminaPlugin 同款）：
+Dimina.getInstance().registerExtModule(
+    com.didi.dimina.ext.objdetect.ObjDetectExtModule.MODULE_NAME,  // "dsh-objdetect"
+    com.didi.dimina.ext.objdetect.ObjDetectExtModule(),
+)
+```
+
+#### 一次性调用 wx.extBridge（event = `dshObjDetect`）
+
+请求 `data`：
+
+| 字段         | 类型    | 必填 | 说明                                                            |
+|--------------|---------|------|-----------------------------------------------------------------|
+| `mode`       | string  | 是   | `live`（原生识别页）/ `photo`（单帧识别）                          |
+| `maxResults` | number  | 否   | 返回检测数上限，默认 10（STREAM 模式受 ML Kit 上限 5 约束）         |
+| `classify`   | boolean | 否   | 是否启用粗分类，默认 `true`                                       |
+| `imagePath`  | string  | photo 必填 | 图片路径：`difile://` 临时路径（chooseImage 直传）或调用方沙盒内绝对路径；越界沙盒直接 fail（防逃逸） |
+
+photo 成功回执（success）：
+
+```json
+{
+  "code": 0,
+  "mode": "photo",
+  "width": 1080,
+  "height": 1440,
+  "detections": [
+    { "id": 1, "label": "Food", "labelZh": "食物", "score": 0.87, "box": [120, 80, 640, 720] }
+  ]
+}
+```
+
+live 流程：申请相机运行时权限（拒绝回 fail `dshObjDetect:fail camera permission denied`）
+→ 原生全屏竖屏 CameraX 预览 + ML Kit STREAM 检测（自带 tracking，开粗分类）+ 原生
+overlay 圆角框/标签 + 左上 ✕ + 底部〔定格识别〕。〔定格识别〕/ ✕ / 系统返回都走
+「拍定格照 → 单帧识别 → success 回执 → 自动关页」：
+
+```json
+{
+  "code": 0,
+  "mode": "live",
+  "snapshotPath": "/data/user/0/<host>/files/dimina-file-system/<appId>/tmp/objdetect_1734...jpg",
+  "snapshotDifile": "difile://objdetect_1734...jpg",
+  "width": 1080,
+  "height": 1440,
+  "detections": [ { "id": 3, "label": "Home good", "labelZh": "居家商品", "score": 0.81, "box": [88, 240, 992, 1360] } ]
+}
+```
+
+- `snapshotPath` 是定格照在**调用方小程序沙盒 temp 根**内的绝对路径（未定格关闭也
+  回最近一帧 jpeg + 当时检测，同一形状）。
+- `snapshotDifile` 是附加字段：同一文件的 `difile://` 路径，小程序 `<image>`/
+  canvas 2d 可直接渲染（WebView 的 difile 拦截只放行 temp/user 两个根）。
+- `box` 一律 `[x0, y0, x1, y1]` 像素坐标，相对回执里的 `width × height`
+  （live=定格照像素系，photo=所选图片像素系）。
+- 标签：ML Kit 预置粗分类五类，`label` 给模型原文、`labelZh` 给中文
+  （0 时尚商品 / 1 食物 / 2 居家商品 / 3 地点 / 4 植物）；无分类结果时标
+  「物体#trackingId」。
+- 错误统一 `{code:-1, errMsg:"dshObjDetect:fail <原因>"}`。
+
+#### 持续流 wx.extOnBridge（event = `dshObjDetectStream`）
+
+live 页运行期间按 500ms 节流推送（`extOnBridge` 不带参数，节流周期固定为契约默认值）：
+
+```js
+wx.extOnBridge({
+  module: 'dsh-objdetect',
+  event: 'dshObjDetectStream',
+  callBack(res) {
+    // res = { detections: [{ id, label, labelZh, score, box: [x0,y0,x1,y1] }], ts }
+    // box 为 0-1 归一化坐标，相对实时预览帧
+  },
+})
+```
+
+live 页关闭即源头停流；`wx.extOffBridge` 或小程序销毁时框架退订。
+
+#### 宿主接入与已知限制
+
+- 权限：相机走 Android 运行时权限（页内申请）；容器侧平台权限闸不拦 `dshObjDetect`
+  事件（自定义事件名不在 `PermissionGate` 映射表内）。宿主的 `dsh-permissions`
+  扩展是 consent 存储读写网关，不承担运行时权限申请。
+- 同一时刻至多一个 live 页；重复调用回 fail `dshObjDetect:fail live session busy`。
+- STREAM 模式 ML Kit 上限 5 个物体；粗分类只有上表五类，细粒度识别需换模型。
+- 未做同层渲染 `<camera>` 组件（周级工程），live 是独立原生页而非页面内组件。
+- ML Kit bundled + CameraX 使宿主 APK 增量约 5MB。
 
 ### 本地文件缓存
 

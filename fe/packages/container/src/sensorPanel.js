@@ -9,7 +9,8 @@
  * UI:右下角抽屉 + 收起态 FAB,挂 document.body(容器 phone-frame 之外,不遮胶囊)。
  * 深浅色跟 prefers-color-scheme(容器页面本身不随小程序深色主题变,面板浮在页面层)。
  *
- * 通道:加速度计 X/Y/Z(±10 m/s²,步进 0.01)+ 摇一摇(随机脉冲序列)+ 重力翻转;
+ * 通道:加速度计 X/Y/Z(±3 g,步进 0.01;容器 2026-12-15 改微信 g 单位,面板注入走
+ * 同一条链路所以也按 g)+ 摇一摇(随机脉冲序列)+ 重力翻转;
  * 罗盘方向(0-360)+ 表盘拖动 + 自动旋转;陀螺仪 X/Y/Z(±10 rad/s);设备方向
  * alpha/beta/gamma。全局「自动摆动」让当前通道按正弦波动,模拟手持晃动,验收免手拖。
  */
@@ -40,7 +41,7 @@ const state = {
 	lastTick: 0,
 	frame: 0,
 	channels: {
-		accelerometer: { x: 0, y: 0, z: 9.81 },
+		accelerometer: { x: 0, y: 0, z: 1 }, // g 量纲:静置竖直基准 1g
 		compass: { direction: 0 },
 		gyroscope: { x: 0, y: 0, z: 0 },
 		deviceMotion: { alpha: 0, beta: 0, gamma: 0 },
@@ -49,9 +50,9 @@ const state = {
 
 const AXIS_CONFIG = {
 	accelerometer: [
-		{ key: 'x', label: 'X', min: -10, max: 10, step: 0.01, unit: ' m/s²' },
-		{ key: 'y', label: 'Y', min: -10, max: 10, step: 0.01, unit: ' m/s²' },
-		{ key: 'z', label: 'Z', min: -10, max: 10, step: 0.01, unit: ' m/s²' },
+		{ key: 'x', label: 'X', min: -3, max: 3, step: 0.01, unit: ' g' },
+		{ key: 'y', label: 'Y', min: -3, max: 3, step: 0.01, unit: ' g' },
+		{ key: 'z', label: 'Z', min: -3, max: 3, step: 0.01, unit: ' g' },
 	],
 	compass: [
 		{ key: 'direction', label: '方向', min: 0, max: 360, step: 1, unit: '°', integer: true },
@@ -120,14 +121,16 @@ function currentPayloads(now, dt) {
 	const accel = { ...values.accelerometer }
 	if (shaking) {
 		// 摇一摇:随机脉冲序列(强抖 X/Y、轻抖 Z),停了自然回落到滑杆基准值。
-		accel.x += (Math.random() * 2 - 1) * 7
-		accel.y += (Math.random() * 2 - 1) * 7
-		accel.z += (Math.random() * 2 - 1) * 3
+		// 幅度按旧 m/s² 面板 ÷9.80665 等强度换算成 g(±0.71/±0.31)。
+		accel.x += (Math.random() * 2 - 1) * 0.71
+		accel.y += (Math.random() * 2 - 1) * 0.71
+		accel.z += (Math.random() * 2 - 1) * 0.31
 	}
 	else if (state.wiggle && state.tab === 'accelerometer') {
-		accel.x += Math.sin(t * 2.1) * 1.8
-		accel.y += Math.sin(t * 1.7 + 1.3) * 1.8
-		accel.z += Math.sin(t * 2.6 + 0.5) * 0.9
+		// 自动摆动:正弦波动幅度同步按 g 换算(旧 1.8/1.8/0.9 m/s²)。
+		accel.x += Math.sin(t * 2.1) * 0.18
+		accel.y += Math.sin(t * 1.7 + 1.3) * 0.18
+		accel.z += Math.sin(t * 2.6 + 0.5) * 0.09
 	}
 
 	if (state.autoRotate) {

@@ -6,7 +6,8 @@ import { createSensorEvent } from '../sensor/shared'
 const accelerometerEvent = createSensorEvent('onAccelerometerChange', 'offAccelerometerChange')
 
 /**
- * 监听加速度数据事件。回调入参 {x, y, z} 单位 m/s²，采样频率由
+ * 监听加速度数据事件。回调入参 {x, y, z} 单位 g（微信官方单位，容器按
+ * 9.80665 换算后上报），采样频率由
  * startAccelerometer 的 interval 决定（on 隐式激活采样时按默认频率）。
  * https://developers.weixin.qq.com/miniprogram/dev/api/device/accelerometer/wx.onAccelerometerChange.html
  *

@@ -23,9 +23,10 @@ import Foundation
  *   start({interval}) → 'game'=20ms / 'ui'=60ms / 'normal'=200ms 节流，未知值落 normal
  *
  * 单位与微信/Android 对齐：
- *   加速度计 {x,y,z} m/s² —— CMAcceleration 单位是 g，×9.80665 换算（Android
- *                   TYPE_ACCELEROMETER 含重力直报 m/s²，CMDeviceMotion.acceleration
- *                   同样含重力，语义一致）
+ *   加速度计 {x,y,z} g —— CMAcceleration 单位就是 g，直报（2026-12-15 改定，
+ *                   微信官方单位；Android 侧 TYPE_ACCELEROMETER 已改 ÷9.80665
+ *                   上报 g，CMDeviceMotion.gravity+userAcceleration 同样含重力，
+ *                   比力语义一致）
  *   陀螺仪   {x,y,z} rad/s —— CMRotationRate 直报，不换算
  *   设备方向 {alpha,beta,gamma} 角度 —— CMAttitude yaw/pitch/roll 弧度转角度；
  *                   alpha=(yaw°+360)%360 归一到 0-360，对齐 Android rotation vector
@@ -111,8 +112,8 @@ public final class SensorAPI: DMPContainerApi {
         }
     }
 
-    // 单位换算：CMAcceleration 是 g，×9.80665 得 m/s²；CMRotationRate 即 rad/s 不换算
-    private static let gravityMs2 = 9.80665
+    // 单位换算：加速度计 g 直报（2026-12-15 改定，不再 ×9.80665）；
+    // CMRotationRate 即 rad/s 不换算
     private static let radiansToDegrees = 180.0 / Double.pi
 
     private static func sourceKey(appId: String, channel: Channel) -> String {
@@ -334,12 +335,11 @@ public final class SensorAPI: DMPContainerApi {
             }
             guard let motion else { return }
 
-            // 加速度：含重力 = gravity + userAcceleration（CMDeviceMotion 无 acceleration 成员，单位 g），×9.80665 换算 m/s²（对齐 Android）
-            let gravity = SensorAPI.gravityMs2
+            // 加速度：含重力 = gravity + userAcceleration（CMDeviceMotion 无 acceleration 成员，单位 g），直报（对齐微信/Android g 量纲）
             SensorAPI.fire(appId: appId, channel: .accelerometer, payload: [
-                "x": (motion.gravity.x + motion.userAcceleration.x) * gravity,
-                "y": (motion.gravity.y + motion.userAcceleration.y) * gravity,
-                "z": (motion.gravity.z + motion.userAcceleration.z) * gravity,
+                "x": motion.gravity.x + motion.userAcceleration.x,
+                "y": motion.gravity.y + motion.userAcceleration.y,
+                "z": motion.gravity.z + motion.userAcceleration.z,
             ])
             // 陀螺仪：CMRotationRate 即 rad/s，直报
             SensorAPI.fire(appId: appId, channel: .gyroscope, payload: [

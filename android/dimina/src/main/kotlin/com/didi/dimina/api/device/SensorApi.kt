@@ -31,7 +31,8 @@ import kotlin.math.sqrt
  *   offXxxChange  → params.success 有值摘单个 id、undefined 摘全部；全部摘除后停源
  *   start({interval}) → 'game'=20ms / 'ui'=60ms / 'normal'=200ms 节流
  *
- * 单位与微信文档一致：加速度 m/s²（SensorEvent.values 直报）、陀螺仪 rad/s（直报）、
+ * 单位与微信文档一致：加速度 g（TYPE_ACCELEROMETER 的 m/s² ÷ SensorManager.GRAVITY_EARTH
+ * 换算，微信官方单位；静止竖握 y≈+1，比力语义/轴定义不变）、陀螺仪 rad/s（直报）、
  * 罗盘 direction 度（rotation vector 算方位角，0=正北）、deviceMotion alpha/beta/gamma 度。
  *
  * owner 隔离：ApiRegistry 跨小程序栈共享，采样源与订阅按 (appId, channel) 隔离；
@@ -318,10 +319,11 @@ class SensorApi : BaseApiHandler() {
 
             val payload = when (channel) {
                 Channel.ACCELEROMETER -> JSONObject().apply {
-                    // TYPE_ACCELEROMETER 的 values 即 m/s²，直报
-                    put("x", values[0].toDouble())
-                    put("y", values[1].toDouble())
-                    put("z", values[2].toDouble())
+                    // TYPE_ACCELEROMETER 的 values 是 m/s²，÷ GRAVITY_EARTH(9.80665) 换算成 g
+                    // 上报（微信官方单位；静止竖握 y≈+1，比力语义/轴定义不变）
+                    put("x", values[0].toDouble() / SensorManager.GRAVITY_EARTH)
+                    put("y", values[1].toDouble() / SensorManager.GRAVITY_EARTH)
+                    put("z", values[2].toDouble() / SensorManager.GRAVITY_EARTH)
                 }
                 Channel.GYROSCOPE -> JSONObject().apply {
                     // TYPE_GYROSCOPE 的 values 即 rad/s，直报

@@ -141,7 +141,7 @@ internal fun buildWavHeader(sampleRate: Int, channels: Int, dataSize: Int): Byte
 internal class PcmWavRecorder(
     private val requestedSampleRate: Int,
     private val channels: Int,
-    maxDurationMs: Long,
+    private val maxDurationMs: Long,
     private val mainHandler: Handler,
     private val onWorkerError: (String) -> Unit,
     private val onLimit: () -> Unit,
@@ -155,7 +155,9 @@ internal class PcmWavRecorder(
     @Volatile private var running = false
     private val lock = Any()
     private var dataSize = 0L
-    private val maxFrames = maxDurationMs * requestedSampleRate / 1000
+    // duration 上限帧数口径对齐 durationMs getter 用 actualRate：构造时按请求采样率占位，
+    // start() 实际采样率确定后回填（请求 8000 回退 48000 时按请求率算会把 600s 上限等比缩短成 100s）
+    private var maxFrames = maxDurationMs * requestedSampleRate / 1000
 
     val durationMs: Long
         get() = synchronized(lock) { if (actualRate <= 0) 0L else dataSize / (actualRate * channels * 2) * 1000 }
@@ -182,6 +184,7 @@ internal class PcmWavRecorder(
             }
             opened = candidate
             actualRate = rate
+            maxFrames = maxDurationMs * actualRate / 1000 // 采样率回填后按实际率重算 duration 上限
             break
         }
         val recorder = opened ?: throw IllegalStateException("audio record init failed")
