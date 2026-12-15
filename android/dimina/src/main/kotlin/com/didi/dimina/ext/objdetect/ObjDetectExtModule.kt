@@ -5,12 +5,14 @@ import android.graphics.BitmapFactory
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import androidx.camera.core.ImageAnalysis
 import androidx.exifinterface.media.ExifInterface
 import com.didi.dimina.api.ext.ExtCallback
 import com.didi.dimina.api.ext.ExtModuleHandler
 import com.didi.dimina.common.LogUtils
 import com.didi.dimina.common.PathUtils
 import com.didi.dimina.ui.container.DiminaActivity
+import com.didi.dimina.ui.view.nativecomponent.NativeCameraComponent
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.objects.DetectedObject
 import com.google.mlkit.vision.objects.ObjectDetection
@@ -28,8 +30,8 @@ import java.util.concurrent.Executors
  * ObjDetectExtModule())` 即启用，demo 宿主与 dsh-Go 同一份实现）。
  *
  * wire 契约（service 侧 `wx.extBridge` / `wx.extOnBridge`）：
- *   一次性 `event='dshObjDetect'`，data `{mode:'live'|'photo', maxResults?=10,
- *   classify?=true}`：
+ *   一次性 `event='dshObjDetect'`，data `{mode:'live'|'photo'|'attach'|'detach',
+ *   maxResults?=10, classify?=true}`：
  *     - photo：data 另带 `imagePath`（`difile://` 临时路径或调用方沙盒内绝对路径，
  *       只读调用方小程序自己的存储，防沙盒逃逸）→ 无 UI 单帧识别 → success
  *       `{code:0, mode:'photo', width, height, detections:[{id,label,labelZh,score,
@@ -41,9 +43,16 @@ import java.util.concurrent.Executors
  *       `{code:0, mode:'live', snapshotPath(绝对路径), snapshotDifile(difile://
  *       可渲染路径, 附加字段), width, height, detections(box=定格照像素坐标)}`
  *       → 自动关页」。
- *   持续订阅 `event='dshObjDetectStream'`：live 页运行期间按 500ms 节流推
- *   `{detections:[{...box 为 0-1 归一化相对预览帧}], ts}`；extOffBridge 或
- *   小程序销毁由框架触发退订（[ApiRegistry] 清理），live 页关闭即源头停流。
+ *     - attach：data 另带 `cameraId`（页面 `<camera>` 组件 id）→ 不开 Activity，
+ *       直接把 ML Kit STREAM 分析器挂到该组件的常驻 ImageAnalysis 上 → success
+ *       `{code:0, mode:'attach', cameraId, maxResults, classify}`，此后经
+ *       dshObjDetectStream 持续推帧；camera 组件销毁/页面退出自动解绑。
+ *     - detach：data `{mode:'detach', cameraId}` → 解绑检测器（幂等）→ success
+ *       `{code:0, mode:'detach', cameraId}`。
+ *   持续订阅 `event='dshObjDetectStream'`：live 页/attach 会话期间按 500ms 节流推
+ *   `{detections:[{...box 为 0-1 归一化相对分析帧}], width, height, ts}`；
+ *   extOffBridge 或小程序销毁由框架触发退订（[ApiRegistry] 清理），live 页关闭
+ *   即源头停流。
  *
  * 检测标签：ML Kit 预置粗分类五类（时尚商品 / 食物 / 居家商品 / 地点 / 植物），
  * `label` 给模型原文、`labelZh` 按归一化文本查表给中文（index 语义在 bundled
@@ -107,6 +116,15 @@ internal object ObjDetectSession {
     @Volatile
     private var livePage: ObjDetectActivity? = null
 
+    /** attach 模式的挂载表（cameraId → 会话）。只在主线程读写。 */
+    private val attachedCameras = mutableMapOf<String, AttachedCamera>()
+
+    private class AttachedCamera(
+        val detector: ObjectDetector,
+        val component: NativeCameraComponent,
+        val maxResults: Int,
+    )
+
     private val streamSinks = LinkedHashSet<ExtCallback>()
     private var lastStreamAt = 0L
 
@@ -122,9 +140,103 @@ internal object ObjDetectSession {
         when (mode) {
             "photo" -> detectPhoto(data.optString("imagePath", ""), maxResults, classify, callback)
             "live" -> startLive(maxResults, classify, callback)
-            else -> callback.onFail(errMsg("dshObjDetect:fail mode must be \"live\" or \"photo\""))
+            "attach" -> attachToCamera(data.optString("cameraId", ""), maxResults, classify, callback)
+            "detach" -> detachFromCamera(data.optString("cameraId", ""), callback)
+            else -> callback.onFail(errMsg("dshObjDetect:fail mode must be \"live\" or \"photo\" or \"attach\" or \"detach\""))
         }
     }
+
+    // ------------------------------------------------------------------
+    // attach：绑定页面 <camera> 组件的常驻 ImageAnalysis（不开 Activity）
+    // ------------------------------------------------------------------
+
+    private fun attachToCamera(cameraId: String, maxResults: Int, classify: Boolean, callback: ExtCallback) {
+        main.post {
+            if (cameraId.isEmpty()) {
+                callback.onFail(errMsg("dshObjDetect:fail cameraId required"))
+                return@post
+            }
+            // 同 cameraId 重复 attach 幂等替换：先解绑旧会话再挂新的。
+            detachCameraLocked(cameraId)
+            val activity = DiminaActivity.foregroundActivityForExtModule()
+            if (activity == null) {
+                callback.onFail(errMsg("dshObjDetect:fail no foreground mini program activity"))
+                return@post
+            }
+            val component = activity.findAttachedCameraComponent(cameraId)
+            if (component == null) {
+                callback.onFail(errMsg("dshObjDetect:fail camera \"$cameraId\" not found on current page"))
+                return@post
+            }
+            val detector = buildDetector(ObjectDetectorOptionsBase.STREAM_MODE, classify)
+            val analyzer = ObjDetectAnalyzer(detector, mainExecutor()) { objects, frameWidth, frameHeight ->
+                onAttachFrame(cameraId, objects, frameWidth, frameHeight)
+            }
+            if (!component.attachStreamAnalyzer(analyzer)) {
+                detector.close()
+                callback.onFail(errMsg("dshObjDetect:fail camera \"$cameraId\" is not running (permission denied or preview stopped)"))
+                return@post
+            }
+            attachedCameras[cameraId] = AttachedCamera(detector, component, maxResults)
+            component.onReleased = { onCameraComponentReleased(cameraId) }
+            callback.onSuccess(
+                JSONObject()
+                    .put("code", 0)
+                    .put("mode", "attach")
+                    .put("cameraId", cameraId)
+                    .put("maxResults", maxResults)
+                    .put("classify", classify),
+            )
+        }
+    }
+
+    private fun detachFromCamera(cameraId: String, callback: ExtCallback) {
+        main.post {
+            detachCameraLocked(cameraId)
+            callback.onSuccess(
+                JSONObject()
+                    .put("code", 0)
+                    .put("mode", "detach")
+                    .put("cameraId", cameraId),
+            )
+        }
+    }
+
+    /** 主线程：解绑并释放 cameraId 的检测会话（幂等，无会话则空操作）。 */
+    private fun detachCameraLocked(cameraId: String) {
+        val removed = attachedCameras.remove(cameraId) ?: return
+        removed.component.detachStreamAnalyzer()
+        removed.component.onReleased = null
+        try {
+            removed.detector.close()
+        } catch (e: Exception) {
+            LogUtils.e(TAG, "close attach detector failed: ${e.message}")
+        }
+    }
+
+    /** camera 组件销毁（页面退出/tab 卸载）时由组件 release 回调，自动解绑。 */
+    fun onCameraComponentReleased(cameraId: String) {
+        main.post { detachCameraLocked(cameraId) }
+    }
+
+    /** attach 会话新的一帧检测结果（主线程回调），归一化后进持续流。 */
+    private fun onAttachFrame(
+        cameraId: String,
+        objects: List<DetectedObject>,
+        frameWidth: Int,
+        frameHeight: Int,
+    ) {
+        val attached = attachedCameras[cameraId] ?: return
+        val normalized = JSONArray()
+        for ((index, obj) in objects.take(attached.maxResults).withIndex()) {
+            normalized.put(detectedObjectJson(obj, ordinal = index + 1, box = frameWidth to frameHeight))
+        }
+        publishStreamFrame(normalized, frameWidth, frameHeight)
+    }
+
+    /** objdetect 主线程执行器（供 analyzer 回调跳回主线程）。 */
+    internal fun mainExecutor(): java.util.concurrent.Executor =
+        java.util.concurrent.Executor { command -> main.post(command) }
 
     // ------------------------------------------------------------------
     // live：原生全屏识别页
@@ -200,14 +312,19 @@ internal object ObjDetectSession {
         }
     }
 
-    /** live 页新的一帧检测结果（box 已归一化 0-1）；按 500ms 节流推给全部订阅者。 */
-    fun publishStreamFrame(detections: JSONArray) {
+    /**
+     * 新的一帧检测结果（box 已归一化 0-1）；按 500ms 节流推给全部订阅者。
+     * payload 带 width/height（分析帧 upright 尺寸），小程序按 cover 映射画框。
+     */
+    fun publishStreamFrame(detections: JSONArray, width: Int, height: Int) {
         if (streamSinks.isEmpty()) return
         val now = SystemClock.elapsedRealtime()
         if (now - lastStreamAt < STREAM_THROTTLE_MS) return
         lastStreamAt = now
         val payload = JSONObject().apply {
             put("detections", detections)
+            put("width", width)
+            put("height", height)
             put("ts", System.currentTimeMillis())
         }
         for (sink in streamSinks.toList()) {

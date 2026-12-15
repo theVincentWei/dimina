@@ -368,7 +368,7 @@ class ObjDetectActivity : ComponentActivity() {
         for ((index, obj) in objects.take(maxResults).withIndex()) {
             normalized.put(ObjDetectSession.detectedObjectJson(obj, ordinal = index + 1, box = width to height))
         }
-        ObjDetectSession.publishStreamFrame(normalized)
+        ObjDetectSession.publishStreamFrame(normalized, frameWidth, frameHeight)
     }
 
     private fun describeObject(obj: DetectedObject): BoxLabel {
