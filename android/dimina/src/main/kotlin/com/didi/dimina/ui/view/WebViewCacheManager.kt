@@ -732,7 +732,13 @@ private fun handleVirtualFileRequest(context: Context, uri: android.net.Uri, app
             return null
         }
 
-        buildLocalFileWebResourceResponse(targetFile)
+        // 范围校验（仅沙盒 temp/user 根）通过后补 CORS 头：页面源是
+        // https://appassets.androidplatform.net，difile:// 属跨源——canvas 2d
+        // 的 createImage/drawImage 走图片加载会被 CORS 拦（QA 2026-12-15 实锤
+        // createImage:fail）。只对放行路径补头，不放开任何额外读取范围。
+        val response = buildLocalFileWebResourceResponse(targetFile) ?: return null
+        response.responseHeaders = mapOf("Access-Control-Allow-Origin" to "*")
+        return response
     } catch (e: Exception) {
         LogUtils.e(WEBVIEW_TAG, "Failed to intercept virtual file: ${uri}", e)
         null
