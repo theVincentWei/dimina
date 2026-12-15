@@ -1,0 +1,12 @@
+{
+  "appId": "wx8c4e2a6d9f0b5173",
+  "name": "Camera 同层渲染验证",
+  "path": "pages/index/index",
+  "versionCode": 1,
+  "versionName": "1.0.0",
+  "permissions": {
+    "scopes": [
+      { "scope": "scope.camera", "desc": "用于相机预览、拍照与物体识别验证" }
+    ]
+  }
+}

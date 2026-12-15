@@ -1,0 +1,36 @@
+<view class="page">
+	<view class="stage">
+		<camera
+			id="cam"
+			class="cam"
+			device-position="back"
+			flash="off"
+			resolution="high"
+			bindinitdone="onCamInit"
+			binderror="onCamError"
+			bindstop="onCamStop"
+		></camera>
+	</view>
+
+	<view class="row">
+		<button class="btn" size="mini" bindtap="onZoomStep" data-delta="-0.5">−</button>
+		<text class="zoom-text">{{zoomText}} / max {{maxZoom}}</text>
+		<button class="btn" size="mini" bindtap="onZoomStep" data-delta="0.5">＋</button>
+	</view>
+	<slider class="slider" min="1" max="{{maxZoom}}" step="0.1" value="{{zoom}}" activeColor="#1f6feb" bindchange="onZoomSlide" />
+
+	<view class="row">
+		<button class="btn" size="mini" type="primary" bindtap="onTakePhoto">拍照</button>
+		<button class="btn" size="mini" type="{{detecting ? 'warn' : 'default'}}" bindtap="toggleDetect">{{detecting ? '停止检测' : 'attach 检测'}}</button>
+	</view>
+
+	<text class="status">{{status}}</text>
+	<text class="stream">检测流：{{streamText}}</text>
+
+	<view wx:for="{{detections}}" wx:key="idx" class="det">{{item.idx}}. {{item.name}} {{item.percent}}%</view>
+
+	<view wx:if="{{photoPath}}" class="photo-block">
+		<text class="photo-info">{{photoInfo}}</text>
+		<image class="photo" src="{{photoPath}}" mode="aspectFit" />
+	</view>
+</view>

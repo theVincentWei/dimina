@@ -1,0 +1,75 @@
+.page {
+	padding: 16rpx 24rpx 48rpx;
+}
+
+.stage {
+	width: 100%;
+	height: 640rpx;
+	border-radius: 16rpx;
+	overflow: hidden;
+	background: #000;
+}
+
+.cam {
+	width: 100%;
+	height: 100%;
+}
+
+.row {
+	display: flex;
+	flex-direction: row;
+	align-items: center;
+	justify-content: center;
+	gap: 24rpx;
+	margin-top: 24rpx;
+}
+
+.btn {
+	min-width: 180rpx;
+}
+
+.zoom-text {
+	min-width: 220rpx;
+	text-align: center;
+	color: #1f2329;
+}
+
+.slider {
+	margin: 8rpx 24rpx 0;
+}
+
+.status,
+.stream {
+	display: block;
+	margin: 24rpx 8rpx 0;
+	color: #57606a;
+	word-break: break-all;
+}
+
+.stream {
+	color: #1f6feb;
+}
+
+.det {
+	margin: 8rpx 8rpx 0;
+	color: #1f2329;
+	background: #ffffff;
+	border-radius: 8rpx;
+	padding: 8rpx 16rpx;
+}
+
+.photo-block {
+	margin-top: 24rpx;
+}
+
+.photo-info {
+	color: #57606a;
+}
+
+.photo {
+	width: 100%;
+	height: 480rpx;
+	margin-top: 8rpx;
+	border-radius: 12rpx;
+	background: #000;
+}

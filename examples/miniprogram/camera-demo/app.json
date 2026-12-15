@@ -1,0 +1,11 @@
+{
+	"pages": [
+		"pages/index/index"
+	],
+	"window": {
+		"navigationBarTitleText": "Camera 同层渲染验证",
+		"navigationBarBackgroundColor": "#f7f7f7",
+		"navigationBarTextStyle": "black",
+		"backgroundColor": "#f2f4f8"
+	}
+}
