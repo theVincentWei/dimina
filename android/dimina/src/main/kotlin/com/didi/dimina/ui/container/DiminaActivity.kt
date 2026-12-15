@@ -3638,6 +3638,17 @@ class DiminaActivity : ComponentActivity() {
         private fun foregroundMiniProgramAppId(): String? =
             visibilityTracker.foregroundAppIds().lastOrNull()
 
+        /**
+         * SDK 内置宿主扩展模块（如 dsh-objdetect）的窄通道：取当前前台小程序的
+         * 活 Activity，用于启动原生识别页并解析调用方沙盒（appId 在页面盖上去
+         * 之前解析）。与 [findLiveActivity]/[foregroundMiniProgramAppId] 同一
+         * 真相源；无前台小程序（或栈上 Activity 已死）返回 null。必须主线程调用。
+         */
+        internal fun foregroundActivityForExtModule(): DiminaActivity? {
+            val appId = foregroundMiniProgramAppId() ?: return null
+            return findLiveActivity(appId)
+        }
+
         fun launch(
             context: Context,
             miniProgram: MiniProgram,
