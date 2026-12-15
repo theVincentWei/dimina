@@ -113,19 +113,56 @@ Dimina 的 render runtime 使用 Vue，但模板编译器和组件 runtime 会�
 
 - 该列表包含运行时内置组件，以及编译期支持的 WXML 模板标签（如 `slot`、`template`、`wxs`、`include`、`import`）。
 - `map` 提供基于宿主 provider 的基础能力。Android / iOS / Harmony 可选接入高德原生 SDK，Web 使用高德 JS API；需要注册 provider、配置平台 Key 和隐私授权。详见[地图接入](./Map-Integration.md)。
-- 同层渲染组件 `video` 已支持 Android / iOS / Harmony。
+- 同层渲染组件 `video` 已支持 Android / iOS / Harmony；`camera` 已支持 Android（CameraX PreviewView 垫层合成，CameraContext 支持 `takePhoto` / `zoom`，并可为 `dsh-objdetect` attach 检测提供帧源，见下文 [dshObjDetect](#宿主扩展模块dshobjdetect原生摄像头--ai-物体识别)）。
 - tabBar 已支持 Android / iOS / Harmony。
 
 ### Android 同层渲染限制
 
 Android 端当前不修改系统 WebView / Chromium 内核，因此同层渲染不是浏览器内核级的 DOM 合成能力，而是通过「原生组件在 WebView 背后 + WebView 按需透明 + Web 命中测试转发手势」实现。该方案能满足 HTML 元素覆盖在原生 `video` 上方的常见场景，但存在以下限制：
 
-- 仅支持已接入原生背板方案的组件；当前主要用于 `video`。
+- 仅支持已接入原生背板方案的组件；当前覆盖 `video` 与 `camera`。
 - 原生组件不真正参与 DOM 渲染树、CSS `z-index` 层叠和浏览器 compositor 合成。
 - HTML 元素可以覆盖在原生组件上方；原生组件只能通过透明占位区域显示出来。
 - 暂不支持 CSS `clip-path`、复杂 `transform`、filter、mask、非矩形裁剪等效果与原生组件同步。
 - 手势以 Web 侧命中测试为准：触摸命中原生占位节点时转发给原生组件，命中 HTML 覆盖元素时由 WebView 自己处理。
 - WebView 透明仅在存在可见原生组件时按需开启，组件全部卸载或隐藏后会恢复默认背景。
+
+### `<camera>` 组件（Android 同层渲染）
+
+Android 用 CameraX `PreviewView`（COMPATIBLE 模式，TextureView 载体）按垫层方案合成，
+CameraContext 能力入口 `wx.createCameraContext()`。运行时权限走 `scope.camera`：
+组件 mount 时页内申请，拒绝回 `binderror`，授权后自动出流。
+
+组件属性（与微信对齐，支持 `propsUpdate` 动态更新）：
+
+| 属性             | 说明                                                                 |
+| ---------------- | -------------------------------------------------------------------- |
+| `device-position` | `front` / `back`（切换重建绑定）                                     |
+| `resolution`     | `low` / `medium` / `high`（目标 480p / 720p / 1080p，切换重建绑定）   |
+| `flash`          | `auto` / `on` / `off` / `torch`                                      |
+| `center-crop`    | `true`（默认，FILL_CENTER）/ `false`（FIT_CENTER）                    |
+| `mode`           | `normal` / `scanCode`（v1 均为预览，扫码识别未接入）                  |
+
+组件事件：
+
+| 事件          | detail                          | 说明                                             |
+| ------------- | ------------------------------- | ------------------------------------------------ |
+| `bindinitdone` | `{ maxZoom }`                  | 相机绑定成功；maxZoom 供 zoom 滑条上限           |
+| `binderror`   | `{ errMsg }`                    | 权限拒绝 / 相机初始化失败                        |
+| `bindstop`    | `{}`                            | 页面隐藏/切后台相机停止；回前台自动恢复          |
+
+CameraContext 方法（Android）：
+
+- `takePhoto({ quality, success, fail })`：quality `high`（默认，原图保留 EXIF）/
+  `normal` / `low`（旋正重编码 JPEG 85/60）；success 回
+  `{ tempImagePath, width, height }`，路径为 `difile://` 临时文件（落调用方小程序
+  沙盒 temp 根），可直接用于 `<image>` / `wx.uploadFile`。
+- `zoom({ zoom, success, fail })`：`CameraControl.setZoomRatio`，请求值钳到
+  `[1, maxZoom]`；success 回 `{ zoom, maxZoom }`（实际生效值与设备上限）。
+- `cameraId`：可选参数；多相机页面可显式指定目标组件，缺省绑定当前页第一个
+  `<camera>`（对齐微信 CameraContext 语义）。
+- `startRecord` / `stopRecord` 沿用既有 `startRecordCamera` / `stopRecordCamera`
+  通道，v1 未接入原生录制。
 
 ## 模板语法支持
 
@@ -407,6 +444,9 @@ DMPApp.init(context, { virtualFilePrefix: 'host-file://' })
 |               | VideoDecoder.getFrameData        | ✓       | ✓   | ✓       | ✓   |
 |               | VideoDecoder.on                  | ✓       | ✓   | ✓       | ✓   |
 |               | VideoDecoder.off                 | ✓       | ✓   | ✓       | ✓   |
+| 媒体 - 相机   | createCameraContext              | ✓       | ✗   | ✗       | ✗   |
+|               | CameraContext.takePhoto          | ✓       | ✗   | ✗       | ✗   |
+|               | CameraContext.zoom               | ✓       | ✗   | ✗       | ✗   |
 | 媒体 - 音频   | createInnerAudioContext          | ✓       | ✗   | ✗       | ✗   |
 |               | InnerAudioContext.play           | ✓       | ✗   | ✗       | ✗   |
 |               | InnerAudioContext.pause          | ✓       | ✗   | ✗       | ✗   |
@@ -740,8 +780,9 @@ DMPAppManager.sharedInstance().registerExtModule("UserModule") { event, data, ca
 ### 宿主扩展模块：dshObjDetect（原生摄像头 + AI 物体识别）
 
 容器 SDK 内置扩展模块 `dsh-objdetect`（Android，`com.didi.dimina.ext.objdetect.ObjDetectExtModule`），
-基于 ML Kit bundled 物体检测（不依赖 GMS，国内可用）+ CameraX 提供两种能力：
-**live**（原生全屏实时识别页）与 **photo**（无 UI 单帧识别）。宿主一行注册即启用：
+基于 ML Kit bundled 物体检测（不依赖 GMS，国内可用）+ CameraX 提供三种能力：
+**live**（原生全屏实时识别页）、**photo**（无 UI 单帧识别）与 **attach/detach**
+（把检测器直挂页面内嵌 `<camera>` 组件，不开 Activity）。宿主一行注册即启用：
 
 ```kotlin
 // Application/Dimina.init 之后（demo 宿主与 dsh-Go DiminaPlugin 同款）：
@@ -757,10 +798,11 @@ Dimina.getInstance().registerExtModule(
 
 | 字段         | 类型    | 必填 | 说明                                                            |
 |--------------|---------|------|-----------------------------------------------------------------|
-| `mode`       | string  | 是   | `live`（原生识别页）/ `photo`（单帧识别）                          |
+| `mode`       | string  | 是   | `live`（原生识别页）/ `photo`（单帧识别）/ `attach`（挂页面相机）/ `detach`（解绑） |
 | `maxResults` | number  | 否   | 返回检测数上限，默认 10（STREAM 模式受 ML Kit 上限 5 约束）         |
 | `classify`   | boolean | 否   | 是否启用粗分类，默认 `true`                                       |
 | `imagePath`  | string  | photo 必填 | 图片路径：`difile://` 临时路径（chooseImage 直传）或调用方沙盒内绝对路径；越界沙盒直接 fail（防逃逸） |
+| `cameraId`   | string  | attach/detach 必填 | 页面 `<camera>` 组件 id（wxml 里的 `id` 属性）              |
 
 photo 成功回执（success）：
 
@@ -804,22 +846,56 @@ overlay 圆角框/标签 + 左上 ✕ + 底部〔定格识别〕。〔定格识�
   「物体#trackingId」。
 - 错误统一 `{code:-1, errMsg:"dshObjDetect:fail <原因>"}`。
 
+#### attach/detach：直挂页面 `<camera>` 组件（同层渲染，不开 Activity）
+
+页面内嵌 `<camera>`（Android 同层渲染组件）并触发 `bindinitdone` 后，把 ML Kit
+STREAM 检测器直接挂到该组件的常驻 ImageAnalysis 上，画面检测全部发生在页面内：
+
+```js
+// 1) 绑定（data.cameraId = <camera> 组件的 id）
+wx.extBridge({
+  module: 'dsh-objdetect',
+  event: 'dshObjDetect',
+  data: { mode: 'attach', cameraId: 'cam', maxResults: 10, classify: true },
+  success(res) {
+    // res = { code: 0, mode: 'attach', cameraId, maxResults, classify }
+    // success 后经 dshObjDetectStream 持续推帧（500ms 节流）
+  },
+  fail(err) { /* cameraId 不存在 / 相机未就绪（权限拒绝或预览停止）回 fail */ },
+})
+
+// 2) 解绑（幂等，未知 cameraId 也回 success）
+wx.extBridge({
+  module: 'dsh-objdetect',
+  event: 'dshObjDetect',
+  data: { mode: 'detach', cameraId: 'cam' },
+})
+```
+
+- attach 前提：目标 `<camera>` 已 `bindinitdone` 且正在出流（权限授予、页面可见）；
+  页面切后台/隐藏后相机停止，回前台需重新 attach（或由页面 onShow 驱动）。
+- 同一 `cameraId` 重复 attach 幂等替换；camera 组件销毁（页面退出/tab 卸载）
+  自动解绑，检测器随组件 release 关闭，不泄漏。
+- attach 与 live 各自独立：attach 会话不影响 live 页的「至多一个」约束。
+
 #### 持续流 wx.extOnBridge（event = `dshObjDetectStream`）
 
-live 页运行期间按 500ms 节流推送（`extOnBridge` 不带参数，节流周期固定为契约默认值）：
+live 页与 attach 会话运行期间按 500ms 节流推送（`extOnBridge` 不带参数，节流周期
+固定为契约默认值）：
 
 ```js
 wx.extOnBridge({
   module: 'dsh-objdetect',
   event: 'dshObjDetectStream',
   callBack(res) {
-    // res = { detections: [{ id, label, labelZh, score, box: [x0,y0,x1,y1] }], ts }
-    // box 为 0-1 归一化坐标，相对实时预览帧
+    // res = { detections: [{ id, label, labelZh, score, box: [x0,y0,x1,y1] }], width, height, ts }
+    // box 为 0-1 归一化坐标，相对 width × height 的分析帧（upright）
+    // 小程序端按 cover 映射换算到预览显示区画框
   },
 })
 ```
 
-live 页关闭即源头停流；`wx.extOffBridge` 或小程序销毁时框架退订。
+live 页关闭或 attach 解绑即源头停流；`wx.extOffBridge` 或小程序销毁时框架退订。
 
 #### 宿主接入与已知限制
 
@@ -828,7 +904,8 @@ live 页关闭即源头停流；`wx.extOffBridge` 或小程序销毁时框架退
   扩展是 consent 存储读写网关，不承担运行时权限申请。
 - 同一时刻至多一个 live 页；重复调用回 fail `dshObjDetect:fail live session busy`。
 - STREAM 模式 ML Kit 上限 5 个物体；粗分类只有上表五类，细粒度识别需换模型。
-- 未做同层渲染 `<camera>` 组件（周级工程），live 是独立原生页而非页面内组件。
+- 同层渲染 `<camera>` 组件已支持（Android，`native/camera`）；live 仍是独立原生页，
+  页面内嵌识别走 attach 模式。`<camera>` 组件属性与事件见上文组件列表说明。
 - ML Kit bundled + CameraX 使宿主 APK 增量约 5MB。
 
 ### 本地文件缓存
