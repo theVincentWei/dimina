@@ -24,6 +24,7 @@ import com.didi.dimina.api.device.ScreenApi
 import com.didi.dimina.api.device.SensorApi
 import com.didi.dimina.api.device.VibrateAPI
 import com.didi.dimina.api.media.AudioApi
+import com.didi.dimina.api.media.CameraApi
 import com.didi.dimina.api.media.ImageApi
 import com.didi.dimina.api.media.VideoApi
 import com.didi.dimina.api.media.VideoToolApi
@@ -460,6 +461,7 @@ class MiniApp private constructor() {
 
         // media
         ImageApi().registerWith(apiRegistry)
+        CameraApi().registerWith(apiRegistry)
         VideoApi().registerWith(apiRegistry)
         VideoToolApi().registerWith(apiRegistry)
         videoDecoderApi.registerWith(apiRegistry)
