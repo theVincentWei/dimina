@@ -2,6 +2,8 @@
     <application>
         <activity android:name="com.didi.dimina.ui.view.nativecomponent.BackendTestActivity"
             android:exported="true" android:theme="@android:style/Theme.Material.Light.NoActionBar" />
+        <activity android:name="com.didi.dimina.ui.view.nativecomponent.CameraTestPage"
+            android:exported="true" android:theme="@android:style/Theme.Material.Light.NoActionBar" />
         <activity android:name="com.didi.dimina.api.ui.LoadingTestActivity"
             android:exported="true" android:theme="@android:style/Theme.Material.Light.NoActionBar" />
         <activity android:name="com.didi.dimina.ui.view.InputFocusTestActivity"

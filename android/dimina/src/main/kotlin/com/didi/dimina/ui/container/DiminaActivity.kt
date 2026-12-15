@@ -160,6 +160,7 @@ import com.didi.dimina.ui.view.NativeComponentHost
 import com.didi.dimina.ui.view.ScanCodeLauncher
 import com.didi.dimina.ui.view.WebViewCacheManager
 import com.didi.dimina.ui.view.nativecomponent.NativeCameraComponent
+import com.didi.dimina.ui.view.nativecomponent.NativeCameraPage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -174,7 +175,7 @@ import kotlin.math.sin
 /**
  * Author: Doslin
  */
-class DiminaActivity : ComponentActivity() {
+class DiminaActivity : ComponentActivity(), NativeCameraPage {
     private val tag = "DiminaActivity"
     // 首屏启动遮罩:root 页 domReady 才关(300ms 淡出)。壳布局不再依赖它——
     // 旧实现顶栏/tabBar/胶囊也等 domReady,页面内容先以全屏无壳状态画出、
@@ -1908,6 +1909,21 @@ class DiminaActivity : ComponentActivity() {
             requestCode,
             grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED,
         )
+    }
+
+    override fun requestCameraPermission(permission: String, requestCode: Int) {
+        androidx.core.app.ActivityCompat.requestPermissions(this, arrayOf(permission), requestCode)
+    }
+
+    override fun cameraComponentAppId(): String = getMiniProgram().appId
+
+    override fun cameraDisplayRotation(): Int {
+        return if (android.os.Build.VERSION.SDK_INT >= 30) {
+            display?.rotation ?: android.view.Surface.ROTATION_0
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.rotation
+        }
     }
 
     fun dispatchNativeComponentTouch(params: JSONObject, sourceBridge: Bridge? = null): Boolean {

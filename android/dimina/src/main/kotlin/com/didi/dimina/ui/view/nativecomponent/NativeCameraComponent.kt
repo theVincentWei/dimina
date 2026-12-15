@@ -1,15 +1,13 @@
 package com.didi.dimina.ui.view.nativecomponent
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.util.Size
 import android.view.Gravity
-import android.view.Surface
 import android.widget.FrameLayout
 import androidx.annotation.MainThread
 import androidx.camera.core.Camera
@@ -19,8 +17,6 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
 import androidx.camera.core.ZoomState
-import androidx.camera.core.resolutionselector.ResolutionSelector
-import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
@@ -30,7 +26,6 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.Observer
 import com.didi.dimina.common.LogUtils
 import com.didi.dimina.common.PathUtils
-import com.didi.dimina.ui.container.DiminaActivity
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -38,6 +33,22 @@ import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
+
+/**
+ * `<camera>` 组件对宿主页面的最小依赖面：[com.didi.dimina.ui.container.DiminaActivity]
+ * 实现；androidTest 用桩替身即可在普通 Activity 场景下验证权限拒绝、事件回传与
+ * 参数更新（不依赖小程序容器初始化）。
+ */
+interface NativeCameraPage : LifecycleOwner {
+    /** scope.camera 运行时权限申请；结果由宿主 onRequestPermissionsResult 转发回组件。 */
+    fun requestCameraPermission(permission: String, requestCode: Int)
+
+    /** 组件归属小程序 appId（拍照落沙盒 temp 根）；未知返回 null。 */
+    fun cameraComponentAppId(): String?
+
+    /** 显示旋转角（Surface.ROTATION_*）。 */
+    fun cameraDisplayRotation(): Int
+}
 
 /**
  * `<camera>` 组件：CameraX 预览的同层渲染实现。
@@ -58,11 +69,15 @@ import kotlin.math.roundToInt
 @SuppressLint("ViewConstructor")
 @MainThread
 class NativeCameraComponent(
-    private val activity: DiminaActivity,
+    context: Context,
+    private val page: NativeCameraPage,
     val id: String,
     private val backend: NativeComponentBackend,
     private val sendEvent: (eventName: String, body: JSONObject) -> Unit,
-) : FrameLayout(activity), NativeComponent, DefaultLifecycleObserver {
+    permissionCheck: (Context, String) -> Int = { ctx, permission ->
+        ContextCompat.checkSelfPermission(ctx, permission)
+    },
+) : FrameLayout(context), NativeComponent, DefaultLifecycleObserver {
 
     override val type = CAMERA_TYPE
     override val view: android.view.View get() = this
@@ -70,7 +85,7 @@ class NativeCameraComponent(
     /** 组件销毁时回调（attach 检测会话借此自动解绑）。主线程触发。 */
     var onReleased: (() -> Unit)? = null
 
-    private val previewView = PreviewView(activity).apply {
+    private val previewView = PreviewView(context).apply {
         implementationMode = PreviewView.ImplementationMode.COMPATIBLE
         scaleType = PreviewView.ScaleType.FILL_CENTER
     }
@@ -98,6 +113,12 @@ class NativeCameraComponent(
     private var permissionRequested = false
     private var permissionGranted = false
     private var permissionDenied = false
+
+    /**
+     * 权限判定：默认走系统检查；androidTest 传 denied 桩
+     * （uiAutomation.revokeRuntimePermission 会杀掉测试进程，测试体内不能用）。
+     */
+    private val permissionChecker = permissionCheck
     private var bindStarted = false
     private var bindRetried = false
     private var presented = false
@@ -106,11 +127,21 @@ class NativeCameraComponent(
     private var released = false
     private var initReported = false
     private var maxZoomRatio = 1.0
+    private var errorRebound = false
     private val permissionRequestCode: Int = acquirePermissionRequestCode()
 
     private val zoomStateObserver = Observer<ZoomState> { state ->
         maxZoomRatio = state.maxZoomRatio.toDouble().coerceAtLeast(1.0)
         reportInitIfNeeded()
+    }
+
+    /** 相机运行中报错（session 配置超时/被系统回收）时重绑一次自愈，仅一次防死循环。 */
+    private val cameraStateObserver = Observer<androidx.camera.core.CameraState> { state ->
+        val error = state.error ?: return@Observer
+        if (released || errorRebound || bindStarted) return@Observer
+        errorRebound = true
+        LogUtils.e(TAG, "camera[$id] runtime error, rebinding once: $error")
+        restartBinding()
     }
 
     init {
@@ -119,7 +150,7 @@ class NativeCameraComponent(
             previewView,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER),
         )
-        activity.lifecycle.addObserver(this)
+        page.lifecycle.addObserver(this)
         ensurePermission()
     }
 
@@ -180,7 +211,7 @@ class NativeCameraComponent(
     override fun release() {
         if (released) return
         released = true
-        activity.lifecycle.removeObserver(this)
+        page.lifecycle.removeObserver(this)
         permissionRequests.remove(permissionRequestCode)
         unbindCamera(sendStop = false)
         cameraProvider = null
@@ -199,18 +230,14 @@ class NativeCameraComponent(
         if (permissionGranted || permissionDenied || permissionRequested) return
         permissionRequested = true
         if (
-            ContextCompat.checkSelfPermission(context, CAMERA_PERMISSION)
+            permissionChecker(context, CAMERA_PERMISSION)
             == PackageManager.PERMISSION_GRANTED
         ) {
             permissionRequested = false
             onPermissionResult(granted = true)
         } else {
             permissionRequests[permissionRequestCode] = this
-            androidx.core.app.ActivityCompat.requestPermissions(
-                activity,
-                arrayOf(CAMERA_PERMISSION),
-                permissionRequestCode,
-            )
+            page.requestCameraPermission(CAMERA_PERMISSION, permissionRequestCode)
         }
     }
 
@@ -234,7 +261,7 @@ class NativeCameraComponent(
         if (released) return
         val shouldRun = presented
             && permissionGranted
-            && activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
+            && page.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
         if (shouldRun) ensureBound() else unbindCamera(sendStop = true)
     }
 
@@ -265,7 +292,7 @@ class NativeCameraComponent(
                 } else {
                     CameraSelector.DEFAULT_BACK_CAMERA
                 }
-                val bound = provider.bindToLifecycle(activity, selector, preview, analysis, capture)
+                val bound = provider.bindToLifecycle(page, selector, preview, analysis, capture)
                 camera = bound
                 activePreview = preview
                 activeAnalysis = analysis
@@ -274,7 +301,8 @@ class NativeCameraComponent(
                 bindStarted = false
                 bindRetried = false
                 boundOnce = true
-                bound.cameraInfo.zoomState?.observe(activity, zoomStateObserver)
+                bound.cameraInfo.zoomState?.observe(page, zoomStateObserver)
+                bound.cameraInfo.cameraState?.observe(page, cameraStateObserver)
                 applyFlash()
                 reportInitIfNeeded()
                 // ZoomState 是异步流：个别设备首值迟滞，兜底补发 initdone。
@@ -303,6 +331,7 @@ class NativeCameraComponent(
         val hadStream = !stopped
         mainHandler.removeCallbacksAndMessages(null)
         camera?.cameraInfo?.zoomState?.removeObserver(zoomStateObserver)
+        camera?.cameraInfo?.cameraState?.removeObserver(cameraStateObserver)
         camera = null
         activePreview = null
         activeAnalysis = null
@@ -350,35 +379,17 @@ class NativeCameraComponent(
         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
         .build()
 
+    /**
+     * ImageCapture 用 MINIMIZE_LATENCY + 默认分辨率（对齐 ObjDetectActivity 先例）：
+     * MAXIMIZE_QUALITY/高分辨率策略在部分虚拟相机上会拖垮 surface 配置（超时
+     * 5s 直接 error），拍照尺寸/质量由 [takePhoto] 的 quality 重编码兜底。
+     */
     private fun buildCapture(): ImageCapture = ImageCapture.Builder()
-        .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-        .setResolutionSelector(resolutionSelector())
+        .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
         .build()
 
-    private fun resolutionSelector(): ResolutionSelector {
-        val target = when (resolution) {
-            "low" -> Size(640, 480)
-            "high" -> Size(1920, 1080)
-            else -> Size(1280, 720)
-        }
-        return ResolutionSelector.Builder()
-            .setResolutionStrategy(
-                ResolutionStrategy(
-                    target,
-                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER,
-                ),
-            )
-            .build()
-    }
 
-    private fun displayRotation(): Int {
-        return if (Build.VERSION.SDK_INT >= 30) {
-            activity.display?.rotation ?: Surface.ROTATION_0
-        } else {
-            @Suppress("DEPRECATION")
-            activity.windowManager.defaultDisplay.rotation
-        }
-    }
+    private fun displayRotation(): Int = page.cameraDisplayRotation()
 
     private fun reportInitIfNeeded(force: Boolean = false) {
         if (released || initReported) return
@@ -441,7 +452,7 @@ class NativeCameraComponent(
             return
         }
         val tempRoot = try {
-            PathUtils.appTempRoot(context.applicationContext, activity.getMiniProgram()?.appId ?: "")
+            PathUtils.appTempRoot(context.applicationContext, page.cameraComponentAppId() ?: "")
         } catch (e: Exception) {
             null
         }

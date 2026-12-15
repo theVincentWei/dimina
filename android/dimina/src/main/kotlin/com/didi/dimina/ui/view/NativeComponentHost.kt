@@ -261,7 +261,7 @@ class NativeComponentHost(
             WEB_VIEW_TYPE -> NativeWebViewComponent(id)
             VIDEO_TYPE -> NativeVideoComponent(id)
             NativeCameraComponent.CAMERA_TYPE ->
-                NativeCameraComponent(activity, id, backend, ::sendEvent)
+                NativeCameraComponent(activity, activity, id, backend, ::sendEvent)
             else -> error("Unsupported native component type: $type")
         }
     }
