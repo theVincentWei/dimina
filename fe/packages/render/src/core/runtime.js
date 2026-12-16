@@ -47,6 +47,9 @@ import { WebGLFramePresentation } from './webgl-frame-presentation'
 
 // [rperf] 渲染批次微维测（性能验证专用，可整体剥离）
 const rperfRnd = { win: [], lastDump: Date.now() }
+// [sdk-flush②] game touch 回退路径合帧打点：moves=收到的 touchmove 总数，folds=被 latest-wins
+// 折叠的条数，sends=实际发往 service 的条数。健康态：moves≈folds+sends（一帧多条只发一条）。
+const rperfTouchFolds = { moves: 0, folds: 0, sends: 0 }
 function rperfRndRecord(ops, execMs, presentMs, decodeMs) {
 	const now = Date.now()
 	rperfRnd.win.push({ ops, execMs, presentMs, decodeMs: decodeMs || 0 })
@@ -59,7 +62,9 @@ function rperfRndRecord(ops, execMs, presentMs, decodeMs) {
 		const presentAvg = g.n > 0 ? (g.ms / g.n).toFixed(1) : '-'
 		console.log('[rperf] rnd: win=5s flush=' + w.length + ' ops=' + w.reduce((s, e) => s + e.ops, 0)
 			+ ' exec_p50=' + pick(execs, 0.5) + 'ms exec_p90=' + pick(execs, 0.9) + 'ms exec_max=' + pick(execs, 1) + 'ms'
-			+ ' present_n=' + g.n + ' present_avg=' + presentAvg + 'ms present_max=' + g.max + 'ms')
+			+ ' present_n=' + g.n + ' present_avg=' + presentAvg + 'ms present_max=' + g.max + 'ms'
+			+ ' touch_moves=' + rperfTouchFolds.moves + ' touch_folds=' + rperfTouchFolds.folds
+			+ ' touch_sends=' + rperfTouchFolds.sends)
 		// 经消息通道回传 service（真机 console 桥不可靠，文件出口为准）
 		message.send({
 			type: 'rperfRender',
@@ -73,6 +78,9 @@ function rperfRndRecord(ops, execMs, presentMs, decodeMs) {
 				present_n: g.n,
 				present_avg: g.n > 0 ? +(g.ms / g.n).toFixed(2) : 0,
 				present_max: g.max,
+				touch_moves: rperfTouchFolds.moves,
+				touch_folds: rperfTouchFolds.folds,
+				touch_sends: rperfTouchFolds.sends,
 				decode_p50: +pick(decodes, 0.5),
 				decode_p90: +pick(decodes, 0.9),
 			},
@@ -80,6 +88,7 @@ function rperfRndRecord(ops, execMs, presentMs, decodeMs) {
 		rperfRnd.win = []
 		rperfRnd.lastDump = now
 		g.n = 0; g.ms = 0; g.max = 0
+		rperfTouchFolds.moves = 0; rperfTouchFolds.folds = 0; rperfTouchFolds.sends = 0
 	}
 }
 import { resolveCanvasExportSize } from './canvas-export-limits'
@@ -2197,6 +2206,9 @@ class Runtime {
 		// move 再立即发，保证事件顺序。
 		const nativeGameTouch = window.__diminaNativeGameTouch === true
 		const queueMoveBatch = (touches, changedTouches, timeStamp) => {
+			// [sdk-flush②] 合帧打点：pending 槽位已有同桥快照 = 本次 move 被 latest-wins 折叠
+			if (this.gameTouchMoveBatch?.bridgeId === bridgeId) rperfTouchFolds.folds++
+			rperfTouchFolds.moves++
 			this.gameTouchMoveBatch = {
 				bridgeId,
 				send: () => sendGameTouch('touchmove', touches, changedTouches, timeStamp),
@@ -3035,6 +3047,7 @@ class Runtime {
 		const batch = this.gameTouchMoveBatch
 		if (!batch) return
 		this.gameTouchMoveBatch = null
+		rperfTouchFolds.sends++
 		batch.send()
 	}
 

@@ -56,7 +56,11 @@ function rperfSvcRecord(ops, ms, encodeMs, compactBytes, binary = 0) {
 			+ ' binary=' + summary.svc.binary_flush + '/' + summary.svc.flush
 			+ ' bin_try=' + summary.svc.bin_try + ' bin_ok=' + summary.svc.bin_ok
 			+ ' bin_noBridge=' + summary.svc.bin_noBridge + ' bin_encErr=' + summary.svc.bin_encErr
-			+ ' bin_err=' + summary.svc.bin_err)
+			+ ' bin_err=' + summary.svc.bin_err
+			// [sdk-flush②] 回退路径 touchmove 合帧打点（render rnd 回传；'-'=本窗无 render 样本）
+			+ ' touch_moves=' + (summary.rnd?.touch_moves ?? '-')
+			+ ' touch_folds=' + (summary.rnd?.touch_folds ?? '-')
+			+ ' touch_sends=' + (summary.rnd?.touch_sends ?? '-'))
 		try {
 			setStorageSync('rperf_kernel', JSON.stringify(summary))
 		}
