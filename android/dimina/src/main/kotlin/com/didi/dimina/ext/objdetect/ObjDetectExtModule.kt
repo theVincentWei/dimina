@@ -13,9 +13,14 @@ import com.didi.dimina.common.LogUtils
 import com.didi.dimina.common.PathUtils
 import com.didi.dimina.ui.container.DiminaActivity
 import com.didi.dimina.ui.view.nativecomponent.NativeCameraComponent
-import org.tensorflow.lite.support.image.TensorImage
-import org.tensorflow.lite.task.vision.detector.Detection
-import org.tensorflow.lite.task.vision.detector.ObjectDetector as TaskObjectDetector
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.objects.DetectedObject
+import com.google.mlkit.vision.objects.ObjectDetection
+import com.google.mlkit.vision.objects.ObjectDetector
+import com.google.mlkit.vision.objects.defaults.ObjectDetectorOptions
+import com.google.mlkit.vision.objects.custom.CustomObjectDetectorOptions
+import com.google.mlkit.vision.objects.ObjectDetectorOptionsBase
+import com.google.mlkit.common.model.LocalModel
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -118,7 +123,7 @@ internal object ObjDetectSession {
     private val attachedCameras = mutableMapOf<String, AttachedCamera>()
 
     private class AttachedCamera(
-        val detector: TaskObjectDetector,
+        val detector: ObjectDetector,
         val component: NativeCameraComponent,
         val maxResults: Int,
     )
@@ -167,9 +172,8 @@ internal object ObjDetectSession {
                 return@post
             }
             val detector = buildDetector(activity, streaming = true, classify = classify, maxResults = maxResults)
-            val tracker = SimpleTracker()
-            val analyzer = ObjDetectAnalyzer(detector, android.os.Handler(android.os.Looper.getMainLooper())) { detections, frameWidth, frameHeight ->
-                onAttachFrame(cameraId, detections, frameWidth, frameHeight, tracker)
+            val analyzer = ObjDetectAnalyzer(detector, mainExecutor()) { objects, frameWidth, frameHeight ->
+                onAttachFrame(cameraId, objects, frameWidth, frameHeight)
             }
             if (!component.attachStreamAnalyzer(analyzer)) {
                 detector.close()
@@ -219,27 +223,19 @@ internal object ObjDetectSession {
     }
 
     /** attach 会话新的一帧检测结果（主线程回调），按契约输出检测帧像素坐标进持续流。 */
+    /** attach 会话新的一帧检测结果（主线程回调），按契约输出检测帧像素坐标进持续流。 */
     private fun onAttachFrame(
         cameraId: String,
-        detections: List<Detection>,
+        objects: List<DetectedObject>,
         frameWidth: Int,
         frameHeight: Int,
-        tracker: SimpleTracker,
     ) {
         val attached = attachedCameras[cameraId] ?: return
-        val trackIds = tracker.assignAll(detections.map { it.boundingBox }, frameWidth, frameHeight)
         val normalized = JSONArray()
-        for ((index, detection) in detections.take(attached.maxResults).withIndex()) {
+        for ((index, obj) in objects.take(attached.maxResults).withIndex()) {
             // 契约：流帧 box 一律像素系（检测帧像素坐标），与 photo/live success 回执一致，
             // 小程序端 boxmap.js 按「检测帧像素 → cover 映射到显示区」换算。
-            normalized.put(
-                detectedObjectJson(
-                    detection,
-                    ordinal = index + 1,
-                    box = null,
-                    trackId = trackIds.getOrNull(index),
-                ),
-            )
+            normalized.put(detectedObjectJson(obj, ordinal = index + 1, box = null))
         }
         publishStreamFrame(normalized, frameWidth, frameHeight)
     }
@@ -382,19 +378,27 @@ internal object ObjDetectSession {
                     val imageWidth = decoded.first
                     val imageHeight = decoded.second
                     val bitmap = decoded.third
-                    val mpImage = org.tensorflow.lite.support.image.TensorImage.fromBitmap(bitmap)
-                    // Task Library detect 为同步调用，已在 io 线程执行。
-                    val detections = detector.detect(mpImage)
-                    val result = JSONObject().apply {
-                        put("code", 0)
-                        put("mode", "photo")
-                        put("width", imageWidth)
-                        put("height", imageHeight)
-                        put("detections", detectionsJson(detections))
-                    }
-                    main.post { callback.onSuccess(result) }
-                    detector.close()
-                    bitmap.recycle()
+                    val input = InputImage.fromBitmap(bitmap, 0)
+                    detector.process(input)
+                        .addOnSuccessListener { objects ->
+                            val result = JSONObject().apply {
+                                put("code", 0)
+                                put("mode", "photo")
+                                put("width", imageWidth)
+                                put("height", imageHeight)
+                                put("detections", detectionsJson(objects, maxResults))
+                            }
+                            main.post { callback.onSuccess(result) }
+                        }
+                        .addOnFailureListener { e ->
+                            main.post {
+                                callback.onFail(errMsg("dshObjDetect:fail ${e.message ?: "detect failed"}"))
+                            }
+                        }
+                        .addOnCompleteListener {
+                            detector.close()
+                            bitmap.recycle()
+                        }
                 } catch (e: Exception) {
                     // pathToReal 抛出 = 路径越界；其余为读文件失败。
                     LogUtils.e(TAG, "photo detect failed: ${e.message}")
@@ -461,36 +465,71 @@ internal object ObjDetectSession {
     /** bundled EfficientDet-Lite0 int8（COCO 80 类/90 槽，TFLITE_METADATA 内嵌 labels.txt）。 */
     internal const val MODEL_ASSET_PATH = "efficientdet_lite0.tflite"
 
+    /**
+     * COCO 80 类自定义模型开关：当前关。模型文件已进仓（4,602,795 B），但 HF
+     * litert-community 镜像的 MediaPipe 格式（输出 [1,N,4]/[1,N,C] 两张量）与
+     * ML Kit CustomObjectDetector 要求的 Model Maker DetectionPostProcess 4 输出
+     * 格式不兼容（真机/模拟器实测初始化即报「expected exactly 4 outputs, found
+     * 2」——ML Kit 与 Task Library 同源校验均拒绝）。拿到 Model Maker 格式模型后
+     * 置 true 并保留双模型回退兜底。识别功能当前走 bundled 5 粗类模型。
+     */
+    internal const val USE_CUSTOM_MODEL = false
+
     internal fun buildDetector(
         context: android.content.Context,
         streaming: Boolean,
         classify: Boolean,
         maxResults: Int = 10,
         scoreThreshold: Float = 0.5f,
-    ): TaskObjectDetector {
-        // Task Library + MediaPipe 格式 EfficientDet-Lite0 int8（bundled assets）。
-        // 标签由 Task Library 从 TFLite 元数据提取；无内置 tracking，trackId 由
-        // [SimpleTracker] 帧间 IoU 匹配补齐（ML Kit 兼容格式的模型已实测不可用：
-        // MediaPipe 3D 输出 vs ML Kit DetectionPostProcess 4D 要求）。
-        // Task Library 无 STREAM/SINGLE 模式区分：detect 为同步调用，节流/丢帧
-        // 策略由调用方（分析线程 + KEEP_ONLY_LATEST）控制。
-        val options = org.tensorflow.lite.task.vision.detector.ObjectDetector.ObjectDetectorOptions.builder()
-            .setMaxResults(maxResults)
-            .setScoreThreshold(scoreThreshold)
-            .setNumThreads(4)
-            .build()
-        return TaskObjectDetector.createFromFileAndOptions(context, MODEL_ASSET_PATH, options)
+    ): ObjectDetector {
+        // 双模型回退（调研报告 §二.6 预列策略）：
+        // 1) 首选 EfficientDet-Lite0 int8 自定义模型（COCO 80 类细标签）——要求
+        //    Model Maker/DetectionPostProcess 4 输出格式；HF litert-community 的
+        //    MediaPipe 格式模型（2 输出）ML Kit/Task 均拒绝初始化（真机实锤
+        //    「expected exactly 4 outputs, found 2」进程级 crash），失败自动回退。
+        // 2) 回退 ML Kit 预置模型（5 粗类，STREAM_MODE 自带 tracking）。
+        //    label 中文映射双表查询：cocoCnMap（自定义标签）未命中回退 zhByText。
+        fun buildCustom(): ObjectDetector {
+            val mode = if (streaming) {
+                ObjectDetectorOptionsBase.STREAM_MODE
+            } else {
+                ObjectDetectorOptionsBase.SINGLE_IMAGE_MODE
+            }
+            val localModel = LocalModel.Builder().setAssetFilePath(MODEL_ASSET_PATH).build()
+            val builder = CustomObjectDetectorOptions.Builder(localModel)
+                .setDetectorMode(mode)
+                .enableMultipleObjects()
+            if (classify) {
+                builder.enableClassification()
+                builder.setClassificationConfidenceThreshold(0.5f)
+                builder.setMaxPerObjectLabelCount(1)
+            }
+            return ObjectDetection.getClient(builder.build())
+        }
+        fun buildBundled(): ObjectDetector {
+            val builder = ObjectDetectorOptions.Builder()
+                .setDetectorMode(if (streaming) ObjectDetectorOptionsBase.STREAM_MODE else ObjectDetectorOptionsBase.SINGLE_IMAGE_MODE)
+            if (classify) builder.enableClassification()
+            builder.enableMultipleObjects()
+            return ObjectDetection.getClient(builder.build())
+        }
+        return if (USE_CUSTOM_MODEL) {
+            try {
+                buildCustom()
+            } catch (e: Exception) {
+                LogUtils.e(TAG, "custom model init failed, falling back to bundled model: ${e.message}")
+                buildBundled()
+            }
+        } else {
+            buildBundled()
+        }
     }
 
-    /** Task Detection 列表 → 契约 detections 数组（像素/归一化坐标由调用方决定）。 */
-    internal fun detectionsJson(
-        detections: List<Detection>,
-        trackIds: List<Int>? = null,
-        maxResults: Int = Int.MAX_VALUE,
-    ): JSONArray {
+    /** DetectedObject 列表 → 契约 detections 数组（像素/归一化坐标由调用方决定）。 */
+    internal fun detectionsJson(objects: List<DetectedObject>, maxResults: Int): JSONArray {
         val array = JSONArray()
-        for ((index, detection) in detections.take(maxResults).withIndex()) {
-            array.put(detectedObjectJson(detection, ordinal = index + 1, box = null, trackId = trackIds?.getOrNull(index)))
+        for ((index, obj) in objects.take(maxResults).withIndex()) {
+            array.put(detectedObjectJson(obj, ordinal = index + 1, box = null))
         }
         return array
     }
@@ -499,30 +538,26 @@ internal object ObjDetectSession {
      * 单个检测对象 → 契约 JSON。[box] 传 null 时取图像像素坐标（photo/定格照），
      * 传 (frameWidth, frameHeight) 时输出 0-1 归一化（持续流）。
      */
-    internal fun detectedObjectJson(
-        detection: Detection,
-        ordinal: Int,
-        box: Pair<Int, Int>? = null,
-        trackId: Int? = null,
-    ): JSONObject {
-        val bounding = detection.boundingBox
-        val category = detection.categories.maxByOrNull { it.score }
+    internal fun detectedObjectJson(obj: DetectedObject, ordinal: Int, box: Pair<Int, Int>?): JSONObject {
+        val bounding = obj.boundingBox
+        val label = obj.labels.maxByOrNull { it.confidence }
+        val trackingId = obj.trackingId
         val normalized = box != null
         val frameWidth = box?.first ?: 1
         val frameHeight = box?.second ?: 1
-        fun coordinate(value: Float, frame: Int): Double =
+        fun coordinate(value: Int, frame: Int): Double =
             if (normalized) (value.toDouble() / frame).coerceIn(0.0, 1.0) else value.toDouble()
         return JSONObject().apply {
-            put("id", trackId ?: ordinal)
-            if (category != null) {
-                put("label", category.label)
-                val zh = zhLabelOf(category.label)
+            put("id", trackingId ?: ordinal)
+            if (label != null) {
+                put("label", label.text)
+                val zh = zhLabelOf(label)
                 put("labelZh", zh)
                 put("labelCn", zh)
-                put("score", category.score.toDouble())
+                put("score", label.confidence.toDouble())
             } else {
                 put("label", "object")
-                val fallback = trackId?.let { "物体#$it" } ?: "物体"
+                val fallback = trackingId?.let { "物体#$it" } ?: "物体"
                 put("labelZh", fallback)
                 put("labelCn", fallback)
                 put("score", 1.0)
@@ -546,10 +581,10 @@ internal object ObjDetectSession {
      * HF litert-community 镜像逐行核对）。`???` 为模型空槽位，映射「未知」；
      * 未命中键回退英文原文；STREAM_MODE 首帧可能空标签，detectedObjectJson 有回退兜底。
      */
-    internal fun zhLabelOf(labelText: String): String {
-        val key = labelText.trim().lowercase()
+    internal fun zhLabelOf(label: DetectedObject.Label): String {
+        val key = label.text.trim().lowercase()
         if (key.isEmpty() || key == "???") return "未知"
-        return cocoCnMap[key] ?: labelText
+        return cocoCnMap[key] ?: label.text
     }
 
     private val cocoCnMap: Map<String, String> = mapOf(

@@ -81,8 +81,18 @@ dependencies {
     implementation(libs.zxing.android.embedded)
     implementation(libs.mlkit.objdetect)
     implementation(libs.mlkit.objdetect.custom)
-    implementation(libs.tensorflow.lite.task.vision)
-    implementation(libs.tensorflow.lite)
+    // Task Library + runtime（排除 tensorflow-lite-api：它与 runtime 同 manifest
+    // namespace，AGP8 校验拒绝共存；runtime 2.14 jar 已自带全套 Java API 类）。
+    // support-api 也传递 tensorflow-lite-api，同样排除（双重保险）。
+    implementation(libs.tensorflow.lite.support.api) {
+        exclude(group = "org.tensorflow", module = "tensorflow-lite-api")
+    }
+    implementation(libs.tensorflow.lite.task.vision) {
+        exclude(group = "org.tensorflow", module = "tensorflow-lite-api")
+    }
+    implementation(libs.tensorflow.lite) {
+        exclude(group = "org.tensorflow", module = "tensorflow-lite-api")
+    }
     implementation(libs.androidx.camera.core)
     implementation(libs.androidx.camera.camera2)
     implementation(libs.androidx.camera.lifecycle)
