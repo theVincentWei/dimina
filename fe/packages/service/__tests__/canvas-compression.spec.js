@@ -105,11 +105,23 @@ describe('negotiated canvas typed array encoding', () => {
 		const descriptor = flush(create(['rle32-v1']), input)
 		expect(encode.mock.calls[0]).toEqual([input.buffer, 'compression-page'])
 		expect(descriptor.__canvasTypedArray).toBe('Uint8Array')
-		// [perf-flush] packed（内联 ArrayBuffer）在 JS 侧转回 base64：DOPS 批次编码器把非 plain
-		// object 视为不可编码并整批回退 compact（road-hop r2 真机 binary 100%→6% 的根因）。
-		// base64 承载的是压缩后数据，压缩语义保留。
-		expect(descriptor.packed).toBeUndefined()
-		expect(Buffer.from(descriptor.base64, 'base64').equals(Buffer.from(input))).toBe(true)
+		// ≥64KB 编码路径保留原生 packed 形态（一次性大块上传，非热路径）。
+		expect(Buffer.from(descriptor.packed).equals(Buffer.from(input))).toBe(true)
+	})
+
+	it('keeps per-frame mid-size typed arrays on the DOPS-safe data-array path', () => {
+		// [perf-flush] 1KB-64KB（每帧实例矩阵 bufferSubData 所在区间）不得进入编码路径：
+		// packed 内联 ArrayBuffer 会让 DOPS 整批回退 compact（binary 100%→6% 根因），
+		// base64 又引入每帧 JS 编码开销（真机 fps 44→31）。data 普通数组 DOPS 全兼容。
+		globalThis.DiminaServiceBridge.canvasBinarySupported = true
+		const encode = vi.fn(buffer => ({ packed: buffer.slice(0) }))
+		globalThis.DiminaServiceBridge.encodeCanvasArrayBuffer = encode
+		const input = new Uint8Array(4096).fill(7)
+		const descriptor = flush(create(['rle32-v1']), input)
+		expect(encode).not.toHaveBeenCalled()
+		expect(descriptor.__canvasTypedArray).toBe('Uint8Array')
+		expect(descriptor.base64).toBeUndefined()
+		expect(descriptor.data).toEqual(Array.from(input))
 	})
 
 	it('retains the negotiated encoding and original typed array kind in the wire descriptor', () => {

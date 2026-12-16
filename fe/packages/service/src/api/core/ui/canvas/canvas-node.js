@@ -671,7 +671,13 @@ function serializeTypedArray(value, bridgeId) {
 	if (typeof ArrayBuffer === 'undefined' || !ArrayBuffer.isView(value)) {
 		return null
 	}
-	if (globalThis.DiminaServiceBridge?.canvasSyncSupported === true && value.byteLength >= 1024) {
+	if (globalThis.DiminaServiceBridge?.canvasSyncSupported === true && value.byteLength >= 65536) {
+		// [perf-flush] 仅 ≥64KB 的大块数据走 base64/rle 编码路径（构建期几何等一次性上传）。
+		// 原阈值 1024B 会把每帧的实例矩阵 bufferSubData（1-12KB）也送进 packed 内联
+		// ArrayBuffer——DOPS writeObject 视非 plain object 整批回退 compact（binary 100%→6%），
+		// 改 base64 又引入每帧 JS 编码 20ms + 载荷膨胀（真机 fps 44→31）。1B-64KB 区间改走
+		// data 普通数组（DOPS FLOAT64_RUN/varint 全兼容、零 JS 编码开销），≥64KB 罕见且
+		// 非热路径，packed 形态保留。
 		const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
 		const encode = globalThis.DiminaServiceBridge?.encodeCanvasArrayBuffer
 		if (typeof encode === 'function' && getWebGLCapabilities(bridgeId)?.typedArrayEncodings?.includes('rle32-v1')) {
@@ -680,22 +686,6 @@ function serializeTypedArray(value, bridgeId) {
 			const buffer = bytes.buffer instanceof ArrayBuffer && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
 				? bytes.buffer : bytes.slice().buffer
 			const encoded = globalThis.DiminaServiceBridge.canvasBinarySupported === true ? encode(buffer, bridgeId) : encode(buffer)
-			// [perf-flush] binary session 就绪时 encoded.packed 是内联 ArrayBuffer。DOPS 批次编码器
-			// （canvas-ops-binary writeObject）把非 plain object 视为不可编码并整批回退 compact——
-			// 过马路 r2（InstancedMesh 每帧 bufferSubData 4KB 实例矩阵）真机实测 binary 100%→6%、
-			// compact 回退+重发把 send_p50 顶回 9ms。packed 转回 base64（base64 的是 rle32 压缩后
-			// 数据，压缩成果保留；渲染层对 base64+rle32-v1 形态本就支持），恢复 DOPS 全兼容。
-			if (encoded && encoded.packed !== undefined) {
-				const out = {
-					__canvasTypedArray: value.constructor.name,
-					base64: arrayBufferToBase64(encoded.packed),
-				}
-				if (encoded.encoding !== undefined) {
-					out.encoding = encoded.encoding
-					out.byteLength = encoded.byteLength
-				}
-				return out
-			}
 			return { __canvasTypedArray: value.constructor.name, ...encoded }
 		}
 		return { __canvasTypedArray: value.constructor.name, base64: arrayBufferToBase64(bytes.slice().buffer) }

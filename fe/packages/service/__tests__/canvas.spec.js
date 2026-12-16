@@ -108,7 +108,8 @@ describe('canvas api', () => {
 			expect([...pixels]).toEqual([255, 0, 0, 255])
 			gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 16, 16, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(1024).fill(255))
 			gl.getAttribLocation(program, 'position')
-			expect(batches.at(-1)[0].args.at(-1)).toMatchObject({ __canvasTypedArray: 'Uint8Array', base64: expect.any(String) })
+			// [perf-flush] 1KB-64KB 走 DOPS 安全的 data 数组路径（原 1024B 阈值的 base64 形态已上移）。
+			expect(batches.at(-1)[0].args.at(-1)).toMatchObject({ __canvasTypedArray: 'Uint8Array', data: Array.from(new Uint8Array(1024).fill(255)) })
 			canvas.dispose()
 			await Promise.resolve()
 		} finally {
