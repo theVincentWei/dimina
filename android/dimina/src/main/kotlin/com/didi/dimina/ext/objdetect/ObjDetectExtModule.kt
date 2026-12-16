@@ -514,6 +514,7 @@ internal object ObjDetectSession {
                     .build()
                 return TaskLibDetector(
                     TaskObjectDetector.createFromFileAndOptions(context, MODEL_ASSET_PATH, options),
+                    streaming = streaming,
                     bundledFactory = { MlKitDetector(buildBundledDetector(streaming, classify)) },
                 )
             } catch (e: Throwable) {
@@ -709,18 +710,23 @@ internal interface ObjDetector : AutoCloseable {
 /** Task Library 主路实现（EfficientDet-Lite0 int8，COCO 80 类细标签）。
  *  detect 内部 catch Throwable：Task 路运行期任何异常（含 NoClassDefFoundError 这类
  *  Error，2026-12-16 真机 R8 裁类 FATAL 实锤——分析线程异常绝不能冒泡杀宿主进程）
- *  自动降级到 [bundledFactory] 建的 bundled ML Kit 代理后续调用，标签粗细退化但
- *  识物页不闪退。 */
+ *  自动降级：流式（attach/live）转 [bundledFactory] 建的 bundled ML Kit STREAM 代理
+ *  （真机 STREAM 路径实锤可靠）；单帧（photo/still）直接返回空列表 fail-safe——
+ *  bundled ML Kit SINGLE_IMAGE_MODE 单帧在公开 libtensorflowlite_jni.so 共存的
+ *  APK 里 native SIGSEGV（2026-12-17 真机实锤，SIGSEGV 无法 Java-catch，不可
+ *  作为降级目标），0 检出优于进程崩溃。 */
 internal class TaskLibDetector(
     private val detector: TaskObjectDetector,
+    private val streaming: Boolean,
     private val bundledFactory: () -> ObjDetector,
 ) : ObjDetector {
 
-    /** 运行期降级代理（懒建，建失败为 null → 返回空列表丢帧）。 */
+    /** 流式运行期降级代理（懒建，建失败为 null → 返回空列表丢帧）。 */
     @Volatile
     private var fallback: ObjDetector? = null
 
     private fun detectWithFallback(
+        singleFrame: Boolean,
         taskCall: () -> List<ObjDetectResult>,
         fallbackCall: (ObjDetector) -> List<ObjDetectResult>,
     ): List<ObjDetectResult> {
@@ -729,8 +735,10 @@ internal class TaskLibDetector(
         } catch (t: Throwable) {
             android.util.Log.e(
                 "ObjDetectExt",
-                "task detect failed, degrading to bundled: ${t.javaClass.simpleName} ${t.message}",
+                "task detect failed: ${t.javaClass.simpleName} ${t.message}",
             )
+            // 单帧 fail-safe：bundled 单帧有 native SIGSEGV 风险（见类注释），不降级。
+            if (singleFrame) return emptyList()
             val fb = synchronized(this) {
                 fallback ?: runCatching { bundledFactory() }.getOrNull()?.also { fallback = it }
             }
@@ -744,12 +752,14 @@ internal class TaskLibDetector(
     }
 
     override fun detect(bitmap: Bitmap): List<ObjDetectResult> = detectWithFallback(
+        singleFrame = true,
         taskCall = { detector.detect(TensorImage.fromBitmap(bitmap)).map(::fromTaskDetection) },
         fallbackCall = { fb -> fb.detect(bitmap) },
     )
 
     override fun detect(image: android.media.Image, rotationDegrees: Int): List<ObjDetectResult> =
         detectWithFallback(
+            singleFrame = false,
             taskCall = {
                 // YUV_420_888 相机帧走 Task Library 官方 MlImage 通路（odml 内部完成
                 // YUV→RGB 与 rotation；输入 320×320 由 Task 库自动 resize）。close 只
@@ -774,7 +784,11 @@ internal class TaskLibDetector(
     }
 }
 
-/** bundled ML Kit 回退实现（5 粗类 + STREAM_MODE tracking），逻辑与切换前一致。 */
+/** bundled ML Kit 回退实现（5 粗类 + STREAM_MODE tracking），逻辑与切换前一致。
+ *  ⚠️ 单帧路径（SINGLE_IMAGE_MODE photo/still）在公开 libtensorflowlite_jni.so
+ *  共存的 release APK 里有 native SIGSEGV（2026-12-17 真机实锤，ML Kit 内部管线
+ *  与公开 TF so 的加载冲突嫌疑）——attach 流式路径实锤可靠；单帧由调用方
+ *  fail-safe 处理（TaskLibDetector 单帧降级不进此路径）。 */
 internal class MlKitDetector(private val detector: ObjectDetector) : ObjDetector {
 
     override fun detect(bitmap: Bitmap): List<ObjDetectResult> =
