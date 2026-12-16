@@ -942,6 +942,47 @@ live 页关闭或 attach 解绑即源头停流；`wx.extOffBridge` 或小程序�
   页面内嵌识别走 attach 模式。`<camera>` 组件属性与事件见上文组件列表说明。
 - ML Kit bundled + CameraX 使宿主 APK 增量约 5MB。
 
+#### COCO 80 类细粒度标签升级路径（实测结论，防重踩）
+
+SDK 已铺好 COCO 80 类细粒度标签的升级路径（`USE_CUSTOM_MODEL` 特性开关 +
+`labelCn` 双字段 + 双模型回退），但**当前必须保持 `USE_CUSTOM_MODEL=false`**。
+换模型前请先读这段实测结论，避免重踩格式坑：
+
+**ML Kit `CustomObjectDetector` 只兼容 TF Model Maker 专门导出的
+DetectionPostProcess 4 输出 TFLite 模型**（每类一个 DetectionPostprocess 自定义算子
++ TFLITE_METADATA 内嵌 AssociatedFile labels.txt）。以下两类「看起来能用」的公开
+模型均已实测被拒（模拟器 androidTest + 真机复现，异常在 detector 初始化时抛出）：
+
+| 候选模型 | 格式 | 实测结果 |
+|---|---|---|
+| EfficientDet-Lite0 int8（HF litert-community 镜像，4,602,795 B） | MediaPipe 格式，输出 `[1,N,4]`/`[1,N,C]` 两张量 | ❌ 初始化报「expected exactly 4 outputs, found 2」 |
+| SSD MobileNet v1 1.0 quant 2018（TF 官方托管，4,183,312 B） | 旧 TOCO 转换输出 3D | ❌ 初始化报「got 3D, expected 4D」 |
+
+获取兼容模型的可行渠道（二选一）：
+
+1. **Kaggle（需登录）**：`kaggle.com/models/tensorflow/efficientdet/tfLite/lite0-int8`
+   —— TF 官方 Model Maker 导出版，mAP 25.69%（Pixel 6 CPU 29.31ms），下载后直接
+   替换 `assets/detect.tflite` 并置 `USE_CUSTOM_MODEL=true`。
+2. **自训/自导出**：TF Model Maker（`model_maker.object_detection`）以 COCO 预训练
+   权重微调后 `model.export(export_dir=..., tflite_filename='detect.tflite')` 导出。
+
+启用前先用 `ObjDetectCustomModelTest`（androidTest）单类跑初始化——它是格式兼容性
+的最权威裁判，客户端层不抛错 + `process` 不报维度错误即通过。
+
+已就绪但未启用的部分（改动面已收口到一处）：
+
+- `assets/detect.tflite` 占位（SSD quant 版，格式不兼容但保留占位）；
+- `ObjDetectExtModule.cocoCnMap`：COCO 90 槽中英对照 80 有效类全量映射
+  （`???` 空槽映射「未知」，含 cell phone=手机 / laptop=笔记本电脑 / potted plant=盆栽
+  / teddy bear=泰迪熊 等质量核对项）；
+- `detectedObjectJson` 已输出 `labelCn`（与 `labelZh` 同值双字段，bundled 模型下
+  `labelCn` 未命中查表回退英文原文）；
+- `buildDetector` 双模型回退 + try/catch 兜底：自定义模型初始化失败自动回退
+  bundled 5 粗类，不再 crash 进程（2026-12-16 真机 FATAL 实锤修复）。
+
+bundled 模型下的 label 语义：`label`=模型原文（Fashion good 等 5 类）、
+`labelZh`/`labelCn`=zhByText 五类中文映射、无分类结果回退「物体#trackingId」。
+
 ### 本地文件缓存
 
 Android、iOS、Harmony 的 FileSystemManager 读写、目录操作、Promise/回调用法和容量边界见 [FileSystemManager 本地文件缓存](./FileSystemManager.md)。
