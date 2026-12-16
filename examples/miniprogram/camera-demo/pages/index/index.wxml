@@ -26,6 +26,7 @@
 
 	<text class="status">{{status}}</text>
 	<text class="stream">检测流：{{streamText}}</text>
+	<text class="stream" wx:if="{{touchDebug}}">touchDebug: {{touchDebug}}</text>
 
 	<view wx:for="{{detections}}" wx:key="idx" class="det">{{item.idx}}. {{item.name}} {{item.percent}}%</view>
 

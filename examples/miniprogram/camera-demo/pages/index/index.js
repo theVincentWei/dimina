@@ -24,6 +24,7 @@ Page({
 		detecting: false,
 		streamText: '未开启',
 		detections: [],
+		touchDebug: '',
 	},
 
 	onReady() {
@@ -32,6 +33,24 @@ Page({
 			return
 		}
 		this._cameraCtx = wx.createCameraContext()
+		// 诊断探针（吞区排查用，验证后随版本移除）：显示每次触摸的落点与
+		// elementFromPoint 命中的元素，定位「按钮点击被触摸桥吞掉」的真相。
+		if (typeof document !== 'undefined') {
+			document.addEventListener(
+				'touchstart',
+				(e) => {
+					const t = e.touches && e.touches[0]
+					if (!t) return
+					const el = document.elementFromPoint(t.clientX, t.clientY)
+					const desc = el
+						? el.tagName + '.' + String(el.className || '').slice(0, 40) +
+							' native=' + (el.closest && el.closest('[data-dimina-native-id]') ? el.closest('[data-dimina-native-id]').dataset.diminaNativeId : 'no')
+						: 'null'
+					this.setData({ touchDebug: 'touch(' + Math.round(t.clientX) + ',' + Math.round(t.clientY) + ') -> ' + desc })
+				},
+				true,
+			)
+		}
 	},
 
 	onUnload() {

@@ -2,12 +2,14 @@
 	padding: 16rpx 24rpx 48rpx;
 }
 
+/* stage 背景必须透明：underlay 架构下相机画面从 WebView 之下的原生层露出，
+   页面在该区域画不透明背景会盖住组件（黑色 stage 实测导致预览黑屏）。 */
 .stage {
 	width: 100%;
 	height: 640rpx;
 	border-radius: 16rpx;
 	overflow: hidden;
-	background: #000;
+	background: transparent;
 }
 
 .cam {
