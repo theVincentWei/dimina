@@ -462,16 +462,20 @@ internal object ObjDetectSession {
     // 检测器与结果整形（live 页也走这里，保持两路输出同形）
     // ------------------------------------------------------------------
 
-    /** bundled EfficientDet-Lite0 int8（COCO 80 类/90 槽，TFLITE_METADATA 内嵌 labels.txt）。 */
-    internal const val MODEL_ASSET_PATH = "efficientdet_lite0.tflite"
+    /** SSD MobileNet v1 1.0 quant（COCO 80 类，DetectionPostProcess 4 输出，ML Kit 标准示例模型）。
+     *  来源：storage.googleapis.com/download.tensorflow.org/models/tflite/coco_ssd_mobilenet_v1_1.0_quant_2018_06_29.zip
+     *  4,183,312 B；标签 91 行含 ??? 空槽首行，cocoCnMap 全覆盖。 */
+    internal const val MODEL_ASSET_PATH = "detect.tflite"
 
     /**
-     * COCO 80 类自定义模型开关：当前关。模型文件已进仓（4,602,795 B），但 HF
-     * litert-community 镜像的 MediaPipe 格式（输出 [1,N,4]/[1,N,C] 两张量）与
-     * ML Kit CustomObjectDetector 要求的 Model Maker DetectionPostProcess 4 输出
-     * 格式不兼容（真机/模拟器实测初始化即报「expected exactly 4 outputs, found
-     * 2」——ML Kit 与 Task Library 同源校验均拒绝）。拿到 Model Maker 格式模型后
-     * 置 true 并保留双模型回退兜底。识别功能当前走 bundled 5 粗类模型。
+     * COCO 80 类自定义模型开关：当前关。实测两个候选模型均与 ML Kit
+     * CustomObjectDetector 不兼容（要求 TF Model Maker 导出的 DetectionPostProcess
+     * 4 输出格式）：
+     * a) EfficientDet-Lite0 int8（HF litert-community，4,602,795 B）——MediaPipe 格式
+     *    2 输出，初始化报「expected 4 outputs, found 2」
+     * b) SSD MobileNet v1 quant 2018（4,183,312 B，TF 官方托管）——TOCO 转换输出
+     *    3D，初始化报「got 3D, expected 4D」
+     * 拿到 Model Maker 导出格式模型后置 true 启用。识别功能当前走 bundled 5 粗类。
      */
     internal const val USE_CUSTOM_MODEL = false
 
