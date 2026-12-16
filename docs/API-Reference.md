@@ -812,7 +812,9 @@ DMPAppManager.sharedInstance().registerExtModule("UserModule") { event, data, ca
 ### 宿主扩展模块：dshObjDetect（原生摄像头 + AI 物体识别）
 
 容器 SDK 内置扩展模块 `dsh-objdetect`（Android，`com.didi.dimina.ext.objdetect.ObjDetectExtModule`），
-基于 ML Kit bundled 物体检测（不依赖 GMS，国内可用）+ CameraX 提供三种能力：
+推理引擎为 **TFLite Task Library + EfficientDet-Lite0 int8（COCO 80 类细标签）**
+（不依赖 GMS，国内可用；Task 初始化失败自动回退 bundled ML Kit 预置模型 5 粗类），
+配 CameraX 提供三种能力：
 **live**（原生全屏实时识别页）、**photo**（无 UI 单帧识别）与 **attach/detach**
 （把检测器直挂页面内嵌 `<camera>` 组件，不开 Activity）。宿主一行注册即启用：
 
@@ -831,8 +833,8 @@ Dimina.getInstance().registerExtModule(
 | 字段         | 类型    | 必填 | 说明                                                            |
 |--------------|---------|------|-----------------------------------------------------------------|
 | `mode`       | string  | 是   | `live`（原生识别页）/ `photo`（单帧识别）/ `attach`（挂页面相机）/ `detach`（解绑） |
-| `maxResults` | number  | 否   | 返回检测数上限，默认 10（STREAM 模式受 ML Kit 上限 5 约束）         |
-| `classify`   | boolean | 否   | 是否启用粗分类，默认 `true`                                       |
+| `maxResults` | number  | 否   | 返回检测数上限，默认 10（Task Library 路径足额生效；仅 bundled ML Kit 回退分支受其 STREAM 上限 5 约束） |
+| `classify`   | boolean | 否   | 是否启用分类，默认 `true`（Task Library 路径模型自带分类恒开，此参数仅对 bundled 回退分支生效） |
 | `imagePath`  | string  | photo 必填 | 图片路径：`difile://` 临时路径（chooseImage 直传）或调用方沙盒内绝对路径；越界沙盒直接 fail（防逃逸） |
 | `cameraId`   | string  | attach/detach 必填 | 页面 `<camera>` 组件 id（wxml 里的 `id` 属性）              |
 
@@ -851,7 +853,7 @@ photo 成功回执（success）：
 ```
 
 live 流程：申请相机运行时权限（拒绝回 fail `dshObjDetect:fail camera permission denied`）
-→ 原生全屏竖屏 CameraX 预览 + ML Kit STREAM 检测（自带 tracking，开粗分类）+ 原生
+→ 原生全屏竖屏 CameraX 预览 + TFLite Task Library 流式检测（COCO 80 类细标签）+ 原生
 overlay 圆角框/标签 + 左上 ✕ + 底部〔定格识别〕。〔定格识别〕/ ✕ / 系统返回都走
 「拍定格照 → 单帧识别 → success 回执 → 自动关页」：
 
@@ -863,7 +865,7 @@ overlay 圆角框/标签 + 左上 ✕ + 底部〔定格识别〕。〔定格识�
   "snapshotDifile": "difile://objdetect_1734...jpg",
   "width": 1080,
   "height": 1440,
-  "detections": [ { "id": 3, "label": "Home good", "labelZh": "居家商品", "score": 0.81, "box": [88, 240, 992, 1360] } ]
+  "detections": [ { "id": 1, "label": "cup", "labelZh": "杯子", "labelCn": "杯子", "score": 0.81, "box": [88, 240, 992, 1360] } ]
 }
 ```
 
@@ -875,15 +877,16 @@ overlay 圆角框/标签 + 左上 ✕ + 底部〔定格识别〕。〔定格识�
   即为 `hostfile://objdetect_...jpg`——回执以实际值为准，勿硬编码 scheme）。
 - `box` 一律 `[x0, y0, x1, y1]` 像素坐标，相对回执里的 `width × height`
   （live=定格照像素系，photo=所选图片像素系）。
-- 标签：ML Kit 预置粗分类五类，`label` 给模型原文、`labelZh` 给中文
-  （0 时尚商品 / 1 食物 / 2 居家商品 / 3 地点 / 4 植物）；无分类结果时标
-  「物体#trackingId」。
+- 标签：主路 COCO 80 类细标签（`label`=模型英文原文如 `cup`，`labelZh`/`labelCn`
+  查 cocoCnMap 给中文如「杯子」，`???` 空槽映射「未知」）；`id` 为帧内序号
+  （Task Library 无内置 tracking；bundled ML Kit 回退分支则用稳定 trackingId）；
+  无分类结果时标「物体」或「物体#trackingId」。
 - 错误统一 `{code:-1, errMsg:"dshObjDetect:fail <原因>"}`。
 
 #### attach/detach：直挂页面 `<camera>` 组件（同层渲染，不开 Activity）
 
-页面内嵌 `<camera>`（Android 同层渲染组件）并触发 `bindinitdone` 后，把 ML Kit
-STREAM 检测器直接挂到该组件的常驻 ImageAnalysis 上，画面检测全部发生在页面内：
+页面内嵌 `<camera>`（Android 同层渲染组件）并触发 `bindinitdone` 后，把流式
+检测器直接挂到该组件的常驻 ImageAnalysis 上，画面检测全部发生在页面内：
 
 ```js
 // 1) 绑定（data.cameraId = <camera> 组件的 id）
@@ -937,51 +940,59 @@ live 页关闭或 attach 解绑即源头停流；`wx.extOffBridge` 或小程序�
   事件（自定义事件名不在 `PermissionGate` 映射表内）。宿主的 `dsh-permissions`
   扩展是 consent 存储读写网关，不承担运行时权限申请。
 - 同一时刻至多一个 live 页；重复调用回 fail `dshObjDetect:fail live session busy`。
-- STREAM 模式 ML Kit 上限 5 个物体；粗分类只有上表五类，细粒度识别需换模型。
+- Task Library 路径 `maxResults` 默认 10、足额生效；仅 bundled ML Kit 回退分支
+  STREAM 上限 5 个物体、标签只有五粗类。
 - 同层渲染 `<camera>` 组件已支持（Android，`native/camera`）；live 仍是独立原生页，
   页面内嵌识别走 attach 模式。`<camera>` 组件属性与事件见上文组件列表说明。
-- ML Kit bundled + CameraX 使宿主 APK 增量约 5MB。
+- TFLite Task Library + EfficientDet-Lite0 int8 + CameraX 使宿主 APK 增量约 7MB。
 
-#### COCO 80 类细粒度标签升级路径（实测结论，防重踩）
+#### 推理引擎：COCO 80 类细粒度标签（已切换，格式坑实测结论防重踩）
 
-SDK 已铺好 COCO 80 类细粒度标签的升级路径（`USE_CUSTOM_MODEL` 特性开关 +
-`labelCn` 双字段 + 双模型回退），但**当前必须保持 `USE_CUSTOM_MODEL=false`**。
-换模型前请先读这段实测结论，避免重踩格式坑：
+SDK 已完成 COCO 80 类细粒度标签切换：**主路 TFLite Task Library +
+EfficientDet-Lite0 int8**（`assets/efficientdet_lite0_int8.tflite`，Kaggle TF 官方
+发布，4,561,184 B，Model Maker DetectionPostProcess 4 输出格式 + 内嵌 90 行
+labelmap），`USE_CUSTOM_MODEL=true`。Task 初始化失败自动回退 bundled ML Kit
+（5 粗类 + STREAM tracking），两条 API 的输出经 `ObjDetectResult` 统一中间表示
+桥接，契约输出同形——回退分支功能完整，只是标签粗细不同。
 
-**ML Kit `CustomObjectDetector` 只兼容 TF Model Maker 专门导出的
-DetectionPostProcess 4 输出 TFLite 模型**（每类一个 DetectionPostprocess 自定义算子
-+ TFLITE_METADATA 内嵌 AssociatedFile labels.txt）。以下两类「看起来能用」的公开
-模型均已实测被拒（模拟器 androidTest + 真机复现，异常在 detector 初始化时抛出）：
+**为什么必须走 Task Library**：ML Kit `CustomObjectDetector` 只兼容 TF Model Maker
+专门导出的 DetectionPostProcess 4 输出 TFLite 模型的 **SSD V1 风格 `[1,1,N,4]`
+4D boxes** 输出；EfficientDet-Lite0 的 Model Maker 格式是 `[1,N,4]` 3D boxes，
+ML Kit 拒收。以下两类「看起来能用」的公开模型均已实测被 ML Kit 拒
+（模拟器 androidTest + 真机复现，异常在 detector 初始化时抛出）：
 
 | 候选模型 | 格式 | 实测结果 |
 |---|---|---|
-| EfficientDet-Lite0 int8（HF litert-community 镜像，4,602,795 B） | MediaPipe 格式，输出 `[1,N,4]`/`[1,N,C]` 两张量 | ❌ 初始化报「expected exactly 4 outputs, found 2」 |
-| SSD MobileNet v1 1.0 quant 2018（TF 官方托管，4,183,312 B） | 旧 TOCO 转换输出 3D | ❌ 初始化报「got 3D, expected 4D」 |
+| EfficientDet-Lite0 int8（HF litert-community 镜像，4,602,795 B） | MediaPipe 格式，输出 `[1,N,4]`/`[1,N,C]` 两张量 | ❌ ML Kit 初始化报「expected exactly 4 outputs, found 2」 |
+| SSD MobileNet v1 1.0 quant 2018（TF 官方托管，4,183,312 B） | 旧 TOCO 转换输出 3D | ❌ ML Kit 初始化报「got 3D, expected 4D」 |
 
-获取兼容模型的可行渠道（二选一）：
+Task Library 官方支持 EfficientDet-Lite0/1/2 与 SSD MobileNet 系（自动 resize 到
+模型输入 320×320，YOLO 系不支持），是 Model Maker 导出格式的正确推理 API。
+相机流 YUV_420_888 帧经 odml `MediaMlImageBuilder(image).setRotation()` →
+`detect(MlImage)` 官方通路（YUV→RGB 与旋转库内完成）；photo/定格照 Bitmap 走
+`TensorImage.fromBitmap` → `detect(TensorImage)`。
+
+换模型/复验格式兼容性：`ObjDetectCustomModelTest`（androidTest）单类跑初始化是
+最权威裁判——注意模拟器双 APK instrumentation 有 Task Library native lib 加载
+已知限制（相关用例已 @Ignore），真机单 APK 无此问题，真机回归时临时摘牌跑单类：
+
+```
+./gradlew :dimina:connectedDebugAndroidTest \
+  -Pandroid.testInstrumentationRunnerArguments.class=com.didi.dimina.ext.objdetect.ObjDetectCustomModelTest
+```
+
+回退路径复验：临时置 `USE_CUSTOM_MODEL=false` 重打包（bundled ML Kit 5 粗类），
+验完切回。bundled 分支 label 语义：`label`=模型原文（Fashion goods 等 5 类），
+`labelZh`/`labelCn` 查 cocoCnMap 未命中回退英文原文，无分类结果回退
+「物体」或「物体#trackingId」。
+
+换源渠道（仍走 Kaggle/自训 Model Maker 导出）：
 
 1. **Kaggle（需登录）**：`kaggle.com/models/tensorflow/efficientdet/tfLite/lite0-int8`
-   —— TF 官方 Model Maker 导出版，mAP 25.69%（Pixel 6 CPU 29.31ms），下载后直接
-   替换 `assets/detect.tflite` 并置 `USE_CUSTOM_MODEL=true`。
+   —— TF 官方 Model Maker 导出版，mAP 25.69%（Pixel 6 CPU 29.31ms），下载后
+   替换 `assets/efficientdet_lite0_int8.tflite`（同步核对 SHA256 与文件大小）。
 2. **自训/自导出**：TF Model Maker（`model_maker.object_detection`）以 COCO 预训练
-   权重微调后 `model.export(export_dir=..., tflite_filename='detect.tflite')` 导出。
-
-启用前先用 `ObjDetectCustomModelTest`（androidTest）单类跑初始化——它是格式兼容性
-的最权威裁判，客户端层不抛错 + `process` 不报维度错误即通过。
-
-已就绪但未启用的部分（改动面已收口到一处）：
-
-- `assets/detect.tflite` 占位（SSD quant 版，格式不兼容但保留占位）；
-- `ObjDetectExtModule.cocoCnMap`：COCO 90 槽中英对照 80 有效类全量映射
-  （`???` 空槽映射「未知」，含 cell phone=手机 / laptop=笔记本电脑 / potted plant=盆栽
-  / teddy bear=泰迪熊 等质量核对项）；
-- `detectedObjectJson` 已输出 `labelCn`（与 `labelZh` 同值双字段，bundled 模型下
-  `labelCn` 未命中查表回退英文原文）；
-- `buildDetector` 双模型回退 + try/catch 兜底：自定义模型初始化失败自动回退
-  bundled 5 粗类，不再 crash 进程（2026-12-16 真机 FATAL 实锤修复）。
-
-bundled 模型下的 label 语义：`label`=模型原文（Fashion good 等 5 类）、
-`labelZh`/`labelCn`=zhByText 五类中文映射、无分类结果回退「物体#trackingId」。
+   权重微调后 `model.export(export_dir=..., tflite_filename='efficientdet_lite0_int8.tflite')` 导出。
 
 ### 本地文件缓存
 
