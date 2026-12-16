@@ -11,7 +11,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.didi.dimina.api.ext.ExtCallback
-import com.google.mlkit.vision.objects.DetectedObject
+import com.didi.dimina.ext.objdetect.ObjDetectResult
 import com.didi.dimina.ext.objdetect.ObjDetectSession
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -434,7 +434,7 @@ class NativeCameraComponentTest {
      */
     @Test
     fun streamFrameBoxesAreFramePixelCoordinates() {
-        val obj = DetectedObject(android.graphics.Rect(120, 80, 640, 720), 7, listOf(DetectedObject.Label("Food", 0.87f, 2)))
+        val obj = ObjDetectResult(android.graphics.RectF(120f, 80f, 640f, 720f), label = "Food", score = 0.87f, trackingId = 7)
         val json = ObjDetectSession.detectedObjectJson(obj, ordinal = 1, box = null)
         val box = json.optJSONArray("box")
         assertNotNull("box required", box)
