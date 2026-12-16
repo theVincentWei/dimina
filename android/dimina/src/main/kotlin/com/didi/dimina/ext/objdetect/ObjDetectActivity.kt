@@ -549,8 +549,14 @@ internal class ObjDetectAnalyzer(
         val frameHeight = if (swap) imageProxy.width else imageProxy.height
         val results: List<ObjDetectResult> = try {
             detector.detect(mediaImage, rotation)
-        } catch (e: Exception) {
-            LogUtils.e("ObjDetectAnalyzer", "stream detect failed: ${e.message}")
+        } catch (t: Throwable) {
+            // Throwable 兜底（含 NoClassDefFoundError 等 Error）：分析线程的异常绝不
+            // 冒泡成进程 FATAL（2026-12-16 真机 R8 裁类 crash 教训）；detector 内部
+            // 已带 bundled 运行期降级，此处再兜一层只丢帧。
+            android.util.Log.e(
+                "ObjDetectAnalyzer",
+                "stream detect failed: ${t.javaClass.simpleName} ${t.message}",
+            )
             imageProxy.close()
             return
         }

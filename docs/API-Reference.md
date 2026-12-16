@@ -950,10 +950,13 @@ live 页关闭或 attach 解绑即源头停流；`wx.extOffBridge` 或小程序�
 
 SDK 已完成 COCO 80 类细粒度标签切换：**主路 TFLite Task Library +
 EfficientDet-Lite0 int8**（`assets/efficientdet_lite0_int8.tflite`，Kaggle TF 官方
-发布，4,561,184 B，Model Maker DetectionPostProcess 4 输出格式 + 内嵌 90 行
-labelmap），`USE_CUSTOM_MODEL=true`。Task 初始化失败自动回退 bundled ML Kit
-（5 粗类 + STREAM tracking），两条 API 的输出经 `ObjDetectResult` 统一中间表示
-桥接，契约输出同形——回退分支功能完整，只是标签粗细不同。
+发布 + tflite-support MetadataWriter 注入 metadata，4,563,075 B，Model Maker
+DetectionPostProcess 4 输出格式 + 内嵌 COCO 90 槽 labelmap），`USE_CUSTOM_MODEL=true`。
+**注意：Task Library 0.4.4 硬性要求模型带 TFLite Model Metadata**，Kaggle 原生
+变体不带（真机实锤 init 报「require TFLite Model Metadata」→ 自动回退 bundled），
+上线模型为注入 metadata 后的版本（SHA256 8c87f729…cb4fa）。Task 初始化失败自动
+回退 bundled ML Kit（5 粗类 + STREAM tracking），两条 API 的输出经 `ObjDetectResult`
+统一中间表示桥接，契约输出同形——回退分支功能完整，只是标签粗细不同。
 
 **为什么必须走 Task Library**：ML Kit `CustomObjectDetector` 只兼容 TF Model Maker
 专门导出的 DetectionPostProcess 4 输出 TFLite 模型的 **SSD V1 风格 `[1,1,N,4]`

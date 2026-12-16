@@ -344,6 +344,10 @@ internal object ObjDetectSession {
             put("height", height)
             put("ts", System.currentTimeMillis())
         }
+        // 流帧探针（联调/验收）：500ms 节流下 ~2 条/s，logcat 直接对 JSON 核对
+        // label/labelCn 细标签与 box 像素系。直走 android.util.Log（release 包
+        // debuggable=false 时 LogUtils 静默，fps 探针同姿势）。
+        android.util.Log.i(TAG, "stream frame: $payload")
         for (sink in streamSinks.toList()) {
             try {
                 sink.onSuccess(payload)
@@ -466,16 +470,20 @@ internal object ObjDetectSession {
     // ------------------------------------------------------------------
 
     /** EfficientDet-Lite0 int8（COCO 80 类细标签，Model Maker DetectionPostProcess 4 输出）。
-     *  来源：Kaggle TensorFlow 官方发布（kaggle.com/models/tensorflow/efficientdet，lite0 int8）。
-     *  4,561,184 B；标签 90 行内嵌元数据含 ??? 空槽，cocoCnMap 全覆盖。 */
+     *  来源：Kaggle TensorFlow 官方发布（kaggle.com/models/tensorflow/efficientdet，lite0 int8）
+     *  + tflite-support MetadataWriter 注入 TFLITE_METADATA（COCO 90 槽 labelmap.txt，
+     *  mean=0/std=255）。Task Library 0.4.4 硬性要求模型带 metadata，Kaggle 原生变体
+     *  不带（真机实锤「require TFLite Model Metadata」→ 回退 bundled），注入后 4,563,075 B，
+     *  SHA256 8c87f7291db2dfcd663a3ebc7b92c609b55b2be13736d280221b4468353cb4fa。 */
     internal const val MODEL_ASSET_PATH = "efficientdet_lite0_int8.tflite"
 
     /**
-     * COCO 80 类自定义模型开关：已开。EfficientDet-Lite0 int8（Kaggle TensorFlow 官方
-     * 发布，4,561,184 B）为 Model Maker DetectionPostProcess 4 输出格式，标签 90 行
-     * 内嵌元数据，cocoCnMap 全覆盖。Task Library 是它的正确推理 API（ML Kit 只吃
-     * SSD V1 风格 [1,1,N,4] 4D boxes，真机 androidTest 实锤两次格式被拒后定位）。
-     * false 时直接走 bundled ML Kit（5 粗类），供回退路径复验。
+     * COCO 80 类自定义模型开关：已开。EfficientDet-Lite0 int8（Kaggle 官方 + 注入
+     * metadata）为 Model Maker DetectionPostProcess 4 输出格式，标签 90 槽内嵌
+     * metadata（labels 与 cocoCnMap 同序，??? @11 + 81-89 空槽）。Task Library 是
+     * 它的正确推理 API（ML Kit 只吃 SSD V1 风格 [1,1,N,4] 4D boxes，真机 androidTest
+     * 实锤两次格式被拒后定位）。false 时直接走 bundled ML Kit（5 粗类），供回退
+     * 路径复验。
      */
     internal const val USE_CUSTOM_MODEL = true
 
@@ -506,6 +514,7 @@ internal object ObjDetectSession {
                     .build()
                 return TaskLibDetector(
                     TaskObjectDetector.createFromFileAndOptions(context, MODEL_ASSET_PATH, options),
+                    bundledFactory = { MlKitDetector(buildBundledDetector(streaming, classify)) },
                 )
             } catch (e: Throwable) {
                 LogUtils.e(TAG, "custom model init failed, falling back to bundled model: ${e.message}")
@@ -697,25 +706,72 @@ internal interface ObjDetector : AutoCloseable {
     fun detect(image: android.media.Image, rotationDegrees: Int): List<ObjDetectResult>
 }
 
-/** Task Library 主路实现（EfficientDet-Lite0 int8，COCO 80 类细标签）。 */
-internal class TaskLibDetector(private val detector: TaskObjectDetector) : ObjDetector {
+/** Task Library 主路实现（EfficientDet-Lite0 int8，COCO 80 类细标签）。
+ *  detect 内部 catch Throwable：Task 路运行期任何异常（含 NoClassDefFoundError 这类
+ *  Error，2026-12-16 真机 R8 裁类 FATAL 实锤——分析线程异常绝不能冒泡杀宿主进程）
+ *  自动降级到 [bundledFactory] 建的 bundled ML Kit 代理后续调用，标签粗细退化但
+ *  识物页不闪退。 */
+internal class TaskLibDetector(
+    private val detector: TaskObjectDetector,
+    private val bundledFactory: () -> ObjDetector,
+) : ObjDetector {
 
-    override fun detect(bitmap: Bitmap): List<ObjDetectResult> =
-        detector.detect(TensorImage.fromBitmap(bitmap)).map(::fromTaskDetection)
+    /** 运行期降级代理（懒建，建失败为 null → 返回空列表丢帧）。 */
+    @Volatile
+    private var fallback: ObjDetector? = null
 
-    override fun detect(image: android.media.Image, rotationDegrees: Int): List<ObjDetectResult> {
-        // YUV_420_888 相机帧走 Task Library 官方 MlImage 通路（odml 内部完成 YUV→RGB
-        // 与 rotation；输入 320×320 由 Task 库自动 resize）。close 只释放 wrapper，
-        // media.Image 生命周期仍归调用方 ImageProxy（检测完成后再还帧）。
-        val mlImage: MlImage = MediaMlImageBuilder(image).setRotation(rotationDegrees).build()
+    private fun detectWithFallback(
+        taskCall: () -> List<ObjDetectResult>,
+        fallbackCall: (ObjDetector) -> List<ObjDetectResult>,
+    ): List<ObjDetectResult> {
         return try {
-            detector.detect(mlImage).map(::fromTaskDetection)
-        } finally {
-            mlImage.close()
+            taskCall()
+        } catch (t: Throwable) {
+            android.util.Log.e(
+                "ObjDetectExt",
+                "task detect failed, degrading to bundled: ${t.javaClass.simpleName} ${t.message}",
+            )
+            val fb = synchronized(this) {
+                fallback ?: runCatching { bundledFactory() }.getOrNull()?.also { fallback = it }
+            }
+            try {
+                if (fb != null) fallbackCall(fb) else emptyList()
+            } catch (t2: Throwable) {
+                LogUtils.e("ObjDetectExt", "bundled fallback detect failed: ${t2.message}")
+                emptyList()
+            }
         }
     }
 
-    override fun close() = detector.close()
+    override fun detect(bitmap: Bitmap): List<ObjDetectResult> = detectWithFallback(
+        taskCall = { detector.detect(TensorImage.fromBitmap(bitmap)).map(::fromTaskDetection) },
+        fallbackCall = { fb -> fb.detect(bitmap) },
+    )
+
+    override fun detect(image: android.media.Image, rotationDegrees: Int): List<ObjDetectResult> =
+        detectWithFallback(
+            taskCall = {
+                // YUV_420_888 相机帧走 Task Library 官方 MlImage 通路（odml 内部完成
+                // YUV→RGB 与 rotation；输入 320×320 由 Task 库自动 resize）。close 只
+                // 释放 wrapper，media.Image 生命周期仍归调用方 ImageProxy（检测完成
+                // 后再还帧）。
+                val mlImage: MlImage = MediaMlImageBuilder(image).setRotation(rotationDegrees).build()
+                try {
+                    detector.detect(mlImage).map(::fromTaskDetection)
+                } finally {
+                    mlImage.close()
+                }
+            },
+            fallbackCall = { fb -> fb.detect(image, rotationDegrees) },
+        )
+
+    override fun close() {
+        try {
+            detector.close()
+        } finally {
+            fallback?.close()
+        }
+    }
 }
 
 /** bundled ML Kit 回退实现（5 粗类 + STREAM_MODE tracking），逻辑与切换前一致。 */

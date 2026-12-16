@@ -81,18 +81,14 @@ dependencies {
     implementation(libs.zxing.android.embedded)
     implementation(libs.mlkit.objdetect)
     implementation(libs.mlkit.objdetect.custom)
-    // Task Library + runtime（排除 tensorflow-lite-api：它与 runtime 同 manifest
-    // namespace，AGP8 校验拒绝共存；runtime 2.14 jar 已自带全套 Java API 类）。
-    // support-api 也传递 tensorflow-lite-api，同样排除（双重保险）。
-    implementation(libs.tensorflow.lite.support.api) {
-        exclude(group = "org.tensorflow", module = "tensorflow-lite-api")
-    }
-    implementation(libs.tensorflow.lite.task.vision) {
-        exclude(group = "org.tensorflow", module = "tensorflow-lite-api")
-    }
-    implementation(libs.tensorflow.lite) {
-        exclude(group = "org.tensorflow", module = "tensorflow-lite-api")
-    }
+    // Task Library + support-api + runtime。TF 2.14 起 java API 类（org.tensorflow.lite.*
+    // 如 DataType）在 tensorflow-lite-api 模块，tensorflow-lite 只有 native so——
+    // 曾把 api 全链 exclude（真机实锤 NoClassDefFoundError DataType → crash，排除
+    // 规则会写进 mavenLocal POM 连宿主一起排除）；现保持 POM 传递，api+runtime 成对
+    // 进入宿主 APK。旧注「manifest 冲突」未在 AGP9 实测复现，如复现用 tools:replace。
+    implementation(libs.tensorflow.lite.support.api)
+    implementation(libs.tensorflow.lite.task.vision)
+    implementation(libs.tensorflow.lite)
     implementation(libs.androidx.camera.core)
     implementation(libs.androidx.camera.camera2)
     implementation(libs.androidx.camera.lifecycle)
