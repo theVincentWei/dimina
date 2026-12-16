@@ -1,5 +1,6 @@
 package com.didi.dimina.core
 
+import android.util.Log
 import com.didi.dimina.engine.qjs.RperfEngineStats
 import org.json.JSONObject
 import java.io.File
@@ -314,6 +315,20 @@ internal object RperfNativeStats {
             putNsStats(json, "touch_post", touch.map { it.postNs })
             // [rperf] END
             writeAtomically(target, json.toString())
+            // [perf-flush] 原生分段账本 logcat 出口（probe 抓取用；微维测期，整块可删）。
+            // fallback=走 WebView 文本通道的 flush 数（通道就绪度）；late_admit=准入晚到帧数
+            // （QuickJS 阻塞等主线程 admission 的直接证据，候选优化 a 的靶子）。
+            try {
+                Log.d("rperf", "[rperf] nat: n=" + samples.size
+                    + " handler_p50=" + json.optDouble("handler_p50_ms", 0.0)
+                    + " json_p50=" + json.optDouble("json_p50_ms", 0.0)
+                    + " packet_p50=" + json.optDouble("packet_p50_ms", 0.0)
+                    + " post_p50=" + json.optDouble("post_p50_ms", 0.0)
+                    + " chars_p50=" + json.optInt("ops_chars_p50", 0)
+                    + " fallback=" + json.optInt("fallback_n", 0)
+                    + " late_admit=" + lateAdmitNow)
+            } catch (_: Throwable) {
+            }
         } catch (_: Throwable) {
             // 打点永不影响渲染
         }
