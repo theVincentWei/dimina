@@ -1,6 +1,7 @@
 package com.didi.dimina.ext.objdetect
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.RectF
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -8,7 +9,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
-import org.junit.Ignore
+import org.junit.Assume
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -16,6 +17,7 @@ import org.junit.runner.RunWith
  * EfficientDet-Lite0 int8 + TFLite Task Library 接入回归（双模型回退经 ObjDetector
  * 抽象桥接）：
  * - bundled 模型（assets/efficientdet_lite0_int8.tflite）加载与推理管线不崩；
+ * - 真实照片检出 COCO 细类（cup → 杯子），photo/attach 同一 detect 代码路径；
  * - labelCn/labelZh 双字段与 COCO 中文映射（??? 空槽 → 未知）；
  * - 无标签对象回退「物体/#id」不崩；
  * - bundled 回退分支（ML Kit 5 粗类）输出与 Task 路径同形。
@@ -24,9 +26,32 @@ import org.junit.runner.RunWith
 class ObjDetectCustomModelTest {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
 
+    /**
+     * 模拟器双 APK instrumentation 有 Task Library native lib 加载已知限制
+     * （教训：不要在模拟器跑 androidTest 全量），检测器初始化类用例一律先
+     * assume 真机——模拟器上显示 skipped 不算失败，真机自动全量运行。
+     */
+    private fun assumeRealDevice() {
+        val f = android.os.Build.FINGERPRINT.lowercase()
+        Assume.assumeTrue(
+            "模拟器跳过（Task Library 双 APK native lib 限制）；真机无此问题",
+            !f.contains("generic") && !f.contains("sdk_gphone") && !f.contains("emulator"),
+        )
+    }
+
     /** 白底合成图：允许 0 检出，detect 不抛错即视为推理管线可用。 */
     private fun whiteBitmap(): Bitmap = Bitmap.createBitmap(320, 320, Bitmap.Config.ARGB_8888).apply {
         eraseColor(Color.WHITE)
+    }
+
+    @Test
+    fun streamingDetectorLoadsAndProcesses() {
+        assumeRealDevice()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        detectAndAssert(
+            ObjDetectSession.buildDetector(context, streaming = true, classify = true),
+            "streaming",
+        )
     }
 
     /** Task Library 初始化 + 同步推理管线（走 ObjDetector 统一接口）。 */
@@ -42,31 +67,49 @@ class ObjDetectCustomModelTest {
         assertTrue("$tag result null", results != null)
     }
 
-    /**
-     * ⚠️ 模拟器双 APK instrumentation 环境有 Task Library native lib 加载已知限制
-     * （教训：不要在模拟器跑 androidTest 全量），故 @Ignore 挡住模拟器；
-     * 真机单 APK 无此问题——真机回归时临时摘牌跑单类：
-     * ./gradlew :dimina:connectedDebugAndroidTest
-     *   -Pandroid.testInstrumentationRunnerArguments.class=com.didi.dimina.ext.objdetect.ObjDetectCustomModelTest
-     */
-    @Ignore("模拟器双 APK native lib 限制；真机单 APK 无此问题，真机回归临时摘牌")
-    @Test
-    fun streamingDetectorLoadsAndProcesses() {
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
-        detectAndAssert(
-            ObjDetectSession.buildDetector(context, streaming = true, classify = true),
-            "streaming",
-        )
-    }
-
-    @Ignore("模拟器双 APK native lib 限制；真机单 APK 无此问题，真机回归临时摘牌")
     @Test
     fun singleImageDetectorLoadsAndProcesses() {
+        assumeRealDevice()
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         detectAndAssert(
             ObjDetectSession.buildDetector(context, streaming = false, classify = true),
             "single",
         )
+    }
+
+    /**
+     * 真实照片检出 COCO 细类回归：assets 真实杯子照片（Wikimedia Commons 实拍图，
+     * 木桌白瓷杯占画面主体）→ Task Library 检出 cup 且中文映射「杯子」。
+     * 与 photo/attach 走同一 [ObjDetector.detect] 代码路径，等效验证推理主路。
+     */
+    @Test
+    fun realWorldPhotoDetectsCocoFineLabel() {
+        assumeRealDevice()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val bitmap = instrumentation.context.assets.open("objdetect-cup.jpg").use {
+            BitmapFactory.decodeStream(it)
+        }
+        assertTrue("test asset decode failed", bitmap.width > 0)
+        val detector = ObjDetectSession.buildDetector(context, streaming = false, classify = true)
+        val results = try {
+            detector.detect(bitmap)
+        } finally {
+            detector.close()
+        }
+        // 逐检出打日志（logcat/instrumentation stdout 直接核对细标签与中文映射）。
+        for (r in results) {
+            android.util.Log.i(
+                "ObjDetectCustomModelTest",
+                "detect: label=${r.label} score=${r.score} box=[${r.box.left.toInt()},${r.box.top.toInt()},${r.box.right.toInt()},${r.box.bottom.toInt()}] zh=${ObjDetectSession.zhLabelOf(r.label)}",
+            )
+        }
+        assertTrue("expected detections on real cup photo, got ${results.size}", results.isNotEmpty())
+        val cup = results.firstOrNull { it.label == "cup" }
+        assertTrue(
+            "expected label=cup among ${results.map { it.label }}",
+            cup != null,
+        )
+        assertEquals("杯子", ObjDetectSession.zhLabelOf(checkNotNull(cup).label))
     }
 
     @Test
