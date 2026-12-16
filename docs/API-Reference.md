@@ -837,8 +837,10 @@ overlay 圆角框/标签 + 左上 ✕ + 底部〔定格识别〕。〔定格识�
 
 - `snapshotPath` 是定格照在**调用方小程序沙盒 temp 根**内的绝对路径（未定格关闭也
   回最近一帧 jpeg + 当时检测，同一形状）。
-- `snapshotDifile` 是附加字段：同一文件的 `difile://` 路径，小程序 `<image>`/
-  canvas 2d 可直接渲染（WebView 的 difile 拦截只放行 temp/user 两个根）。
+- `snapshotDifile` 是附加字段：同一文件的虚拟路径，小程序 `<image>`/canvas 2d 可
+  直接渲染（拦截只放行 temp/user 两个根）。前缀跟随宿主
+  `virtualFilePrefix` 配置（缺省 `difile://`；dsh-go 配置为 `hostfile://` 时回执
+  即为 `hostfile://objdetect_...jpg`——回执以实际值为准，勿硬编码 scheme）。
 - `box` 一律 `[x0, y0, x1, y1]` 像素坐标，相对回执里的 `width × height`
   （live=定格照像素系，photo=所选图片像素系）。
 - 标签：ML Kit 预置粗分类五类，`label` 给模型原文、`labelZh` 给中文

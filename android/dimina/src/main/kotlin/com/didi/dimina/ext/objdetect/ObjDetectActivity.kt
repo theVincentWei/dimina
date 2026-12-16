@@ -36,6 +36,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.didi.dimina.common.LogUtils
+import com.didi.dimina.common.PathUtils
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.objects.DetectedObject
 import com.google.mlkit.vision.objects.ObjectDetector
@@ -464,7 +465,10 @@ class ObjDetectActivity : ComponentActivity() {
                             put("code", 0)
                             put("mode", "live")
                             put("snapshotPath", file.absolutePath)
-                            put("snapshotDifile", "difile://${file.name}")
+                            // 跟随宿主虚拟文件前缀（dsh-go 配置 hostfile:// 时 WebViewClient
+                            // 只拦该前缀；硬编码 difile:// 会让 canvas createImage 拿不到
+                            // 拦截响应，表现为「图片加载失败」——真机联调 2026-12-16 实锤）。
+                            put("snapshotDifile", PathUtils.pathToVirtual(file))
                             put("width", width)
                             put("height", height)
                             put("detections", ObjDetectSession.detectionsJson(objects, maxResults))
