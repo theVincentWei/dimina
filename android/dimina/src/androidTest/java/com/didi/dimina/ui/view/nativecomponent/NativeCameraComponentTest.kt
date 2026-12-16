@@ -433,10 +433,9 @@ class NativeCameraComponentTest {
      */
     @Test
     fun streamFrameBoxesAreFramePixelCoordinates() {
-        val obj = com.google.mlkit.vision.objects.DetectedObject(
-            android.graphics.Rect(120, 80, 640, 720),
-            7,
-            listOf(com.google.mlkit.vision.objects.DetectedObject.Label("Food", 0.87f, 2)),
+        val obj = org.tensorflow.lite.task.vision.detector.Detection.create(
+            android.graphics.RectF(120f, 80f, 640f, 720f),
+            listOf(org.tensorflow.lite.support.label.Category("Food", 0.87f)),
         )
         val json = ObjDetectSession.detectedObjectJson(obj, ordinal = 1, box = null)
         val box = json.optJSONArray("box")

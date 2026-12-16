@@ -49,7 +49,7 @@ android {
     
     // Add configuration to not compress jsapp files
     androidResources {
-        noCompress += listOf("json", "zip") // Don't compress these files
+        noCompress += listOf("json", "zip", "tflite") // Don't compress these
     }
 }
 
@@ -80,6 +80,9 @@ dependencies {
     implementation (libs.ui.tooling)
     implementation(libs.zxing.android.embedded)
     implementation(libs.mlkit.objdetect)
+    implementation(libs.mlkit.objdetect.custom)
+    implementation(libs.tensorflow.lite.task.vision)
+    implementation(libs.tensorflow.lite)
     implementation(libs.androidx.camera.core)
     implementation(libs.androidx.camera.camera2)
     implementation(libs.androidx.camera.lifecycle)

@@ -37,10 +37,8 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.didi.dimina.common.LogUtils
 import com.didi.dimina.common.PathUtils
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.objects.DetectedObject
-import com.google.mlkit.vision.objects.ObjectDetector
-import com.google.mlkit.vision.objects.ObjectDetectorOptionsBase
+import org.tensorflow.lite.task.vision.detector.Detection
+import org.tensorflow.lite.task.vision.detector.ObjectDetector
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -82,6 +80,7 @@ class ObjDetectActivity : ComponentActivity() {
     private var imageCapture: ImageCapture? = null
     private var streamDetector: ObjectDetector? = null
     private var stillDetector: ObjectDetector? = null
+    private val liveTracker = SimpleTracker()
 
     // 命名避开平台 Context.getMainExecutor()（同名属性 getter 会撞 JVM 签名）
     private val uiExecutor: Executor by lazy { ContextCompat.getMainExecutor(this) }
@@ -261,8 +260,8 @@ class ObjDetectActivity : ComponentActivity() {
         // 检测器先建好：streamDetector 会被逐帧复用（每帧建/关检测器是灾难）。
         streamDetector?.close()
         stillDetector?.close()
-        streamDetector = ObjDetectSession.buildDetector(ObjectDetectorOptionsBase.STREAM_MODE, classify)
-        stillDetector = ObjDetectSession.buildDetector(ObjectDetectorOptionsBase.SINGLE_IMAGE_MODE, classify)
+        streamDetector = ObjDetectSession.buildDetector(this, streaming = true, classify = classify)
+        stillDetector = ObjDetectSession.buildDetector(this, streaming = false, classify = classify)
 
         val future = ProcessCameraProvider.getInstance(applicationContext)
         future.addListener({
@@ -290,9 +289,10 @@ class ObjDetectActivity : ComponentActivity() {
                     finishWithError("detector init failed")
                     return@addListener
                 }
+                val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
                 analysis.setAnalyzer(
                     analysisExecutor,
-                    ObjDetectAnalyzer(streamDetectorReady, uiExecutor, ::onStreamResults),
+                    ObjDetectAnalyzer(streamDetectorReady, mainHandler, ::onStreamResults),
                 )
 
                 val capture = ImageCapture.Builder()
@@ -359,32 +359,45 @@ class ObjDetectActivity : ComponentActivity() {
     // STREAM 检测结果（主线程回调）
     // ------------------------------------------------------------------
 
-    private fun onStreamResults(objects: List<DetectedObject>, width: Int, height: Int) {
+    private fun onStreamResults(detections: List<Detection>, width: Int, height: Int) {
         frameWidth = width
         frameHeight = height
+        val trackIds = liveTracker.assignAll(detections.map { it.boundingBox }, width, height)
         overlayView.submit(
-            objects.map { obj -> MappedBox(mapToView(obj.boundingBox), describeObject(obj)) },
+            detections.mapIndexed { index, detection ->
+                MappedBox(
+                    mapToView(detection.boundingBox),
+                    describeObject(detection, trackIds.getOrNull(index)),
+                )
+            },
         )
         // 契约：流帧 box 一律像素系（检测帧像素坐标），与 success 回执一致。
         val normalized = JSONArray()
-        for ((index, obj) in objects.take(maxResults).withIndex()) {
-            normalized.put(ObjDetectSession.detectedObjectJson(obj, ordinal = index + 1, box = null))
+        for ((index, detection) in detections.take(maxResults).withIndex()) {
+            normalized.put(
+                ObjDetectSession.detectedObjectJson(
+                    detection,
+                    ordinal = index + 1,
+                    box = null,
+                    trackId = trackIds.getOrNull(index),
+                ),
+            )
         }
         ObjDetectSession.publishStreamFrame(normalized, frameWidth, frameHeight)
     }
 
-    private fun describeObject(obj: DetectedObject): BoxLabel {
-        val label = obj.labels.maxByOrNull { it.confidence }
+    private fun describeObject(detection: Detection, trackId: Int?): BoxLabel {
+        val category = detection.categories.maxByOrNull { it.score }
         return when {
-            label != null ->
-                BoxLabel("${ObjDetectSession.zhLabelOf(label)} ${(label.confidence * 100).roundToInt()}%", true)
-            obj.trackingId != null -> BoxLabel("物体#${obj.trackingId}", false)
+            category != null ->
+                BoxLabel("${ObjDetectSession.zhLabelOf(category.label)} ${(category.score * 100).roundToInt()}%", true)
+            trackId != null -> BoxLabel("物体#$trackId", false)
             else -> BoxLabel("物体", false)
         }
     }
 
     /** 分析帧 upright 像素坐标 → 预览 View 坐标（FILL_CENTER）。 */
-    private fun mapToView(bounding: Rect): RectF {
+    private fun mapToView(bounding: RectF): RectF {
         if (frameWidth <= 0 || frameHeight <= 0 || overlayView.width <= 0 || overlayView.height <= 0) {
             return RectF(bounding)
         }
@@ -458,28 +471,24 @@ class ObjDetectActivity : ComponentActivity() {
                 saveBitmapAsJpeg(decoded.third, file)
                 val width = decoded.first
                 val height = decoded.second
-                val input = InputImage.fromBitmap(decoded.third, 0)
-                detector.process(input)
-                    .addOnSuccessListener { objects ->
-                        val result = JSONObject().apply {
-                            put("code", 0)
-                            put("mode", "live")
-                            put("snapshotPath", file.absolutePath)
-                            // 跟随宿主虚拟文件前缀（dsh-go 配置 hostfile:// 时 WebViewClient
-                            // 只拦该前缀；硬编码 difile:// 会让 canvas createImage 拿不到
-                            // 拦截响应，表现为「图片加载失败」——真机联调 2026-12-16 实锤）。
-                            put("snapshotDifile", PathUtils.pathToVirtual(file))
-                            put("width", width)
-                            put("height", height)
-                            put("detections", ObjDetectSession.detectionsJson(objects, maxResults))
-                        }
-                        reported = true
-                        ObjDetectSession.completeLive(result)
-                        finish()
-                    }
-                    .addOnFailureListener { e ->
-                        finishWithError("detect failed: ${e.message ?: "unknown"}")
-                    }
+                val mpImage = org.tensorflow.lite.support.image.TensorImage.fromBitmap(decoded.third)
+                // Task detect 同步调用，已在 ioExecutor 线程。
+                val results = detector.detect(mpImage)
+                val result = JSONObject().apply {
+                    put("code", 0)
+                    put("mode", "live")
+                    put("snapshotPath", file.absolutePath)
+                    // 跟随宿主虚拟文件前缀（dsh-go 配置 hostfile:// 时 WebViewClient
+                    // 只拦该前缀；硬编码 difile:// 会让 canvas createImage 拿不到
+                    // 拦截响应，表现为「图片加载失败」——真机联调 2026-12-16 实锤）。
+                    put("snapshotDifile", PathUtils.pathToVirtual(file))
+                    put("width", width)
+                    put("height", height)
+                    put("detections", ObjDetectSession.detectionsJson(results))
+                }
+                reported = true
+                ObjDetectSession.completeLive(result)
+                finish()
             } catch (e: Exception) {
                 LogUtils.e(TAG, "still detect failed: ${e.message}")
                 finishWithError("detect failed: ${e.message ?: "unknown"}")
@@ -531,34 +540,49 @@ class ObjDetectActivity : ComponentActivity() {
 internal class BoxLabel(val text: String, val classified: Boolean)
 
 /**
- * 逐帧分析：YUV → InputImage（带旋转）→ STREAM 检测（复用 [detector]）→
- * [uiExecutor] 回调。close imageProxy 挂在任务完成回调上，保证 ML Kit 用完
- * mediaImage 再还帧；KEEP_ONLY_LATEST 会在识别慢于帧率时自动丢帧。
+ * 逐帧分析：YUV → Bitmap（含显示方向旋转）→ MPImage → Task 同步检测 →
+ * [mainHandler] 回调。close imageProxy 在 detect 完成后执行；Task detect 在
+ * analysis 线程同步跑（EfficientDet-Lite0 int8 单帧 30~50ms），KEEP_ONLY_LATEST
+ * 在识别慢于帧率时自动丢帧。
  */
-@OptIn(ExperimentalGetImage::class)
 internal class ObjDetectAnalyzer(
     private val detector: ObjectDetector,
-    private val uiExecutor: Executor,
-    private val onResults: (objects: List<DetectedObject>, frameWidth: Int, frameHeight: Int) -> Unit,
+    private val mainHandler: android.os.Handler,
+    private val onResults: (detections: List<Detection>, frameWidth: Int, frameHeight: Int) -> Unit,
 ) : ImageAnalysis.Analyzer {
 
-    @SuppressLint("UnsafeOptInUsageError")
+    private var frameSeq = 0L
+    private var lastLogAt = 0L
+
     override fun analyze(imageProxy: androidx.camera.core.ImageProxy) {
-        val mediaImage = imageProxy.image
-        if (mediaImage == null) {
+        try {
+            // CameraX toBitmap：YUV_420_888 → RGB，并按 imageInfo.rotation 旋到显示方向。
+            val bitmap = imageProxy.toBitmap()
+            val frameWidth = bitmap.width
+            val frameHeight = bitmap.height
+            val mpImage = org.tensorflow.lite.support.image.TensorImage.fromBitmap(bitmap)
+            val results = detector.detect(mpImage)
+
+            // FPS 观测（验收项）：每 5s 打一次帧间隔均值。
+            frameSeq++
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now - lastLogAt >= 5000) {
+                if (lastLogAt > 0) {
+                    android.util.Log.i(
+                        "ObjDetectAnalyzer",
+                        "fps≈${frameSeq * 1000f / (now - lastLogAt)} ($frameSeq frames / ${now - lastLogAt}ms)",
+                    )
+                }
+                frameSeq = 0
+                lastLogAt = now
+            }
+
+            mainHandler.post { onResults(results, frameWidth, frameHeight) }
+        } catch (e: Exception) {
+            android.util.Log.e("ObjDetectAnalyzer", "stream detect failed: ${e.message}")
+        } finally {
             imageProxy.close()
-            return
         }
-        val rotation = imageProxy.imageInfo.rotationDegrees
-        val input = InputImage.fromMediaImage(mediaImage, rotation)
-        // upright 帧宽高：rotation 90/270 时宽高互换
-        val swap = rotation == 90 || rotation == 270
-        val frameWidth = if (swap) imageProxy.height else imageProxy.width
-        val frameHeight = if (swap) imageProxy.width else imageProxy.height
-        detector.process(input)
-            .addOnSuccessListener(uiExecutor) { objects -> onResults(objects, frameWidth, frameHeight) }
-            .addOnFailureListener { e -> LogUtils.e("ObjDetectAnalyzer", "stream detect failed: ${e.message}") }
-            .addOnCompleteListener { _ -> imageProxy.close() }
     }
 }
 
