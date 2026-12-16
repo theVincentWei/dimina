@@ -1746,6 +1746,20 @@ class WebGLRenderingContextProxy {
 		}
 
 		this.updateState(method, args)
+		// [sdk-flush①] bufferSubData 5 参形态按区间切片：WebGL 规范 srcOffset/length 以元素计，
+		// 切片后重写为 3 参形态（target, dstByteOffset, slicedView），渲染层 GPU 语义等价，
+		// 序列化只含区间字节（road-hop r4 的 addUpdateRange 每帧发全容量数组由此降到区间大小，
+		// DOPS data 数组与 compact 两条编码路径同时受益）。
+		// 防御：非视图/非整数/length≤0/越界 → 保留原 args 全量序列化，绝不因切片引入报错或丢帧。
+		if (method === 'bufferSubData' && args.length >= 5 && ArrayBuffer.isView(args[2])) {
+			const srcView = args[2]
+			const srcOffset = args[3]
+			const sliceLength = args[4]
+			if (Number.isInteger(srcOffset) && Number.isInteger(sliceLength) && sliceLength > 0
+				&& srcOffset >= 0 && srcOffset + sliceLength <= srcView.length) {
+				args = [args[0], args[1], srcView.subarray(srcOffset, srcOffset + sliceLength)]
+			}
+		}
 		const operation = {
 			op: 'contextCall',
 			contextId: this.contextId,
