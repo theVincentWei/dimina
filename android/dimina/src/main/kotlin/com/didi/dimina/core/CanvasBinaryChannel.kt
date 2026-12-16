@@ -43,7 +43,10 @@ internal class CanvasBinaryChannel(view: WebView, private val readiness: (Boolea
         probing = true
         val generation = token
         webview.evaluateJavascript("globalThis.__diminaCanvasBinaryAcknowledgements===1 && typeof __diminaCanvasBinaryConnect==='function' && __diminaCanvasBinaryConnect(${JSONObject.quote(token)})") { result ->
-            if (token != generation || result != "true") return@evaluateJavascript
+            // [perf-flush] 页面尚未就绪（连接函数还没注入）时放开 probing 闸，允许后续重试。
+            // 原实现此分支直接 return，probing 永久为 true → 之后所有 probe() 调用被吞，
+            // 通道可能整场不可就绪，每帧 flush 只能走 WebView 文本通道（~9-10ms/帧）。
+            if (token != generation || result != "true") { probing = false; return@evaluateJavascript }
             try {
                 val ports = WebViewCompat.createWebMessageChannel(webview)
                 port = ports[0]

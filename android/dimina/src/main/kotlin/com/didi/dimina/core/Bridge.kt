@@ -76,6 +76,7 @@ class Bridge(
     @Volatile
     private var resourceLoadId: String? = null
     private val canvasChannel = CanvasBinaryChannel(options.webview) { ready -> options.jscore.setCanvasBinaryReady(id, ready) }
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val pageVisibilityLedger = PageVisibilityLedger { delivery ->
         options.jscore.postMessage(
             if (delivery == PageVisibilityDelivery.SHOW) "pageShow" else "pageHide",
@@ -138,6 +139,21 @@ class Bridge(
         if (nativeGameTouchEnabled) {
             options.webview.evaluateJavascript("window.__diminaNativeGameTouch=true", null)
         }
+
+        // [perf-flush] 二进制通道就绪探测提前到页面就绪时。原实现 probe() 只在 canvasNodeSync
+        // 回退分支顺带触发——游戏容器通常没有 sync canvas 查询，通道可能整场不可就绪，
+        // 每帧 canvasNodeFlush 只能走 WebView 文本通道（postMessage ~9-10ms/帧）。
+        // 每 2s 重试至就绪；probe() 幂等（ready/probing 双闸，页未就绪的尝试自动放开闸）。
+        val eagerProbe = object : Runnable {
+            override fun run() {
+                if (destroyed) return
+                canvasChannel.probe()
+                if (!canvasBinaryReady()) {
+                    mainHandler.postDelayed(this, 2000)
+                }
+            }
+        }
+        mainHandler.postDelayed(eagerProbe, 500)
 
         // 通知渲染线程加载资源
         options.webview.postMessage(

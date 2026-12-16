@@ -105,7 +105,11 @@ describe('negotiated canvas typed array encoding', () => {
 		const descriptor = flush(create(['rle32-v1']), input)
 		expect(encode.mock.calls[0]).toEqual([input.buffer, 'compression-page'])
 		expect(descriptor.__canvasTypedArray).toBe('Uint8Array')
-		expect(Buffer.from(descriptor.packed).equals(Buffer.from(input))).toBe(true)
+		// [perf-flush] packed（内联 ArrayBuffer）在 JS 侧转回 base64：DOPS 批次编码器把非 plain
+		// object 视为不可编码并整批回退 compact（road-hop r2 真机 binary 100%→6% 的根因）。
+		// base64 承载的是压缩后数据，压缩语义保留。
+		expect(descriptor.packed).toBeUndefined()
+		expect(Buffer.from(descriptor.base64, 'base64').equals(Buffer.from(input))).toBe(true)
 	})
 
 	it('retains the negotiated encoding and original typed array kind in the wire descriptor', () => {

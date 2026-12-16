@@ -53,7 +53,10 @@ function rperfSvcRecord(ops, ms, encodeMs, compactBytes, binary = 0) {
 		console.log('[rperf] svc: win=5s flush=' + summary.svc.flush + ' ops=' + summary.svc.ops
 			+ ' send_p50=' + summary.svc.send_p50 + 'ms send_p90=' + summary.svc.send_p90 + 'ms'
 			+ ' enc_p50=' + summary.svc.encode_p50 + 'ms bytes=' + summary.svc.compact_kb + 'KB'
-			+ ' binary=' + summary.svc.binary_flush + '/' + summary.svc.flush)
+			+ ' binary=' + summary.svc.binary_flush + '/' + summary.svc.flush
+			+ ' bin_try=' + summary.svc.bin_try + ' bin_ok=' + summary.svc.bin_ok
+			+ ' bin_noBridge=' + summary.svc.bin_noBridge + ' bin_encErr=' + summary.svc.bin_encErr
+			+ ' bin_err=' + summary.svc.bin_err)
 		try {
 			setStorageSync('rperf_kernel', JSON.stringify(summary))
 		}
@@ -677,6 +680,22 @@ function serializeTypedArray(value, bridgeId) {
 			const buffer = bytes.buffer instanceof ArrayBuffer && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
 				? bytes.buffer : bytes.slice().buffer
 			const encoded = globalThis.DiminaServiceBridge.canvasBinarySupported === true ? encode(buffer, bridgeId) : encode(buffer)
+			// [perf-flush] binary session 就绪时 encoded.packed 是内联 ArrayBuffer。DOPS 批次编码器
+			// （canvas-ops-binary writeObject）把非 plain object 视为不可编码并整批回退 compact——
+			// 过马路 r2（InstancedMesh 每帧 bufferSubData 4KB 实例矩阵）真机实测 binary 100%→6%、
+			// compact 回退+重发把 send_p50 顶回 9ms。packed 转回 base64（base64 的是 rle32 压缩后
+			// 数据，压缩成果保留；渲染层对 base64+rle32-v1 形态本就支持），恢复 DOPS 全兼容。
+			if (encoded && encoded.packed !== undefined) {
+				const out = {
+					__canvasTypedArray: value.constructor.name,
+					base64: arrayBufferToBase64(encoded.packed),
+				}
+				if (encoded.encoding !== undefined) {
+					out.encoding = encoded.encoding
+					out.byteLength = encoded.byteLength
+				}
+				return out
+			}
 			return { __canvasTypedArray: value.constructor.name, ...encoded }
 		}
 		return { __canvasTypedArray: value.constructor.name, base64: arrayBufferToBase64(bytes.slice().buffer) }
