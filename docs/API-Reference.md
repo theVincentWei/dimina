@@ -129,9 +129,41 @@ Android 端当前不修改系统 WebView / Chromium 内核，因此同层渲染�
 
 ### `<camera>` 组件（Android 同层渲染）
 
-Android 用 CameraX `PreviewView`（COMPATIBLE 模式，TextureView 载体）按垫层方案合成，
+Android 用 CameraX 手动 SurfaceTexture 通路（TextureView 载体）按垫层方案合成，
 CameraContext 能力入口 `wx.createCameraContext()`。运行时权限走 `scope.camera`：
 组件 mount 时页内申请，拒绝回 `binderror`，授权后自动出流。
+
+**垫层透明契约（必读）**：垫层方案下原生相机画面位于 WebView **之下**，页面在组件
+rect 的绘制必须**完全透明**（祖先链上任何一层画了不透明背景都会盖住画面），否则
+预览黑屏。正反例：
+
+```xml
+<!-- ✅ 正例：组件容器背景透明，透出下层原生画面 -->
+<view class="cam-stage">            <!-- .cam-stage 不设 background -->
+  <camera id="cam" ...></camera>
+</view>
+```
+```css
+/* ✅ 正例配套：容器只做圆角/裁切，不画背景 */
+.cam-stage { position: relative; width: 100%; border-radius: 16rpx; overflow: hidden; }
+```
+
+```xml
+<!-- ❌ 反例：容器画不透明背景（哪怕黑色），会整层盖住原生相机画面 → 黑屏 -->
+<view class="cam-stage cam-stage-black">
+  <camera id="cam" ...></camera>
+</view>
+```
+```css
+/* ❌ 反例配套：黑底会挡住下层画面；且祖先链（card/page 等）同样不能画不透明背景 */
+.cam-stage-black { background: #000; }
+```
+
+- 想要「组件未就绪时显示占位色」：占位应画在 `<camera>` **插槽内容**里（slot 内容
+  绘制在组件区域上层的 WebView 内），而不是容器背景。
+- 检测框/字幕等需要叠画在画面上的元素：放在组件 rect 内的 `<canvas type="2d">`
+  或普通 view（WebView 层，绘制在原生画面之上），配 `background: transparent`。
+- `previewRendersWhenAttachedDirectlyToRoot`（androidTest）锁定该契约回归。
 
 组件属性（与微信对齐，支持 `propsUpdate` 动态更新）：
 
