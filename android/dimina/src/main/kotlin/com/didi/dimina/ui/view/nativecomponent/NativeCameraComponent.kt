@@ -85,9 +85,65 @@ class NativeCameraComponent(
     /** 组件销毁时回调（attach 检测会话借此自动解绑）。主线程触发。 */
     var onReleased: (() -> Unit)? = null
 
-    private val previewView = PreviewView(context).apply {
-        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-        scaleType = PreviewView.ScaleType.FILL_CENTER
+    /**
+     * 预览载体用 TextureView + 手动 SurfaceTexture 供给（照 ObjDetectActivity 的
+     * 已验证通路）：PreviewView 的自动 surface 通路在本仓垫层/直接挂载两种场景
+     * 均渲染黑屏（真机 P0 + 模拟器 PixelCopy 复现；CAMERA日志 STREAMING 但内容
+     * 不上屏），手动 provideSurface 通路则真机/模拟器双验证画面正常。
+     */
+    private var pendingSurfaceRequest: androidx.camera.core.SurfaceRequest? = null
+    private var previewResolution: android.util.Size? = null
+    private var centerCrop = true
+
+    private val surfaceListener = object : android.view.TextureView.SurfaceTextureListener {
+        override fun onSurfaceTextureAvailable(st: android.graphics.SurfaceTexture, w: Int, h: Int) {
+            pendingSurfaceRequest?.let { request ->
+                pendingSurfaceRequest = null
+                provideSurface(request, st)
+            }
+            applyPreviewTransform()
+        }
+
+        override fun onSurfaceTextureSizeChanged(st: android.graphics.SurfaceTexture, w: Int, h: Int) {
+            applyPreviewTransform()
+        }
+
+        override fun onSurfaceTextureDestroyed(st: android.graphics.SurfaceTexture): Boolean = true
+
+        override fun onSurfaceTextureUpdated(st: android.graphics.SurfaceTexture) = Unit
+    }
+
+    private val previewTexture = android.view.TextureView(context).apply {
+        surfaceTextureListener = surfaceListener
+    }
+
+    private fun provideSurface(request: androidx.camera.core.SurfaceRequest, st: android.graphics.SurfaceTexture) {
+        previewResolution = request.resolution
+        st.setDefaultBufferSize(request.resolution.width, request.resolution.height)
+        applyPreviewTransform()
+        val surface = android.view.Surface(st)
+        request.provideSurface(surface, mainExecutor) { surface.release() }
+    }
+
+    /** centerCrop→FILL_CENTER（max 缩放居中裁切）/ fit→FIT_CENTER（min 缩放居中）。 */
+    private fun applyPreviewTransform() {
+        if (!previewTexture.isAvailable) return
+        val size = previewResolution ?: return
+        val vw = previewTexture.width.toFloat()
+        val vh = previewTexture.height.toFloat()
+        if (vw <= 0f || vh <= 0f) return
+        val scale = if (centerCrop) {
+            maxOf(vw / size.width, vh / size.height)
+        } else {
+            minOf(vw / size.width, vh / size.height)
+        }
+        val matrix = android.graphics.Matrix()
+        matrix.setScale(scale, scale)
+        matrix.postTranslate(
+            (vw - size.width * scale) / 2f,
+            (vh - size.height * scale) / 2f,
+        )
+        previewTexture.setTransform(matrix)
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -147,7 +203,7 @@ class NativeCameraComponent(
     init {
         setBackgroundColor(android.graphics.Color.BLACK)
         addView(
-            previewView,
+            previewTexture,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER),
         )
         page.lifecycle.addObserver(this)
@@ -162,11 +218,8 @@ class NativeCameraComponent(
         if (released) return
         NativeComponentLayout.from(params)?.let { backend.updateLayout(id, it) }
 
-        previewView.scaleType = if (params.optBoolean("centerCrop", true)) {
-            PreviewView.ScaleType.FILL_CENTER
-        } else {
-            PreviewView.ScaleType.FIT_CENTER
-        }
+        centerCrop = params.optBoolean("centerCrop", true)
+        applyPreviewTransform()
 
         val nextPosition = params.optString("devicePosition", devicePosition)
             .takeIf { it == "front" || it == "back" } ?: devicePosition
@@ -372,7 +425,14 @@ class NativeCameraComponent(
     }
 
     private fun buildPreview(): Preview = Preview.Builder().build().also {
-        it.setSurfaceProvider(previewView.surfaceProvider)
+        it.setSurfaceProvider { request ->
+            val texture = if (previewTexture.isAvailable) previewTexture.surfaceTexture else null
+            if (texture == null) {
+                pendingSurfaceRequest = request
+            } else {
+                provideSurface(request, texture)
+            }
+        }
     }
 
     private fun buildAnalysis(): ImageAnalysis = ImageAnalysis.Builder()

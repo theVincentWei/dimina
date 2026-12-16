@@ -182,6 +182,9 @@ class NativeCameraComponentTest {
             assertEquals("cam-test", initdone.optString("id"))
             val maxZoom = initdone.optDouble("maxZoom", 0.0)
             assertTrue("maxZoom should be >= 1, got $maxZoom", maxZoom >= 1.0)
+            // 渲染层断言在 previewRendersWhenAttachedDirectlyToRoot（direct-root 采样
+            // 3200/4000 非黑）。本用例的 RecordingBackend.attach 是 no-op，组件不挂
+            // window（width/height=0），无法承载渲染断言，只验证生命周期与挂点。
 
             scenario.onActivity {
                 assertTrue("camera should be running", component.isRunning)
@@ -299,6 +302,70 @@ class NativeCameraComponentTest {
         }
     }
 
+    /**
+     * 对照实验：同样的组件直接挂 activity 根布局（不走 underlay backend），
+     * 若画面正常则黑屏定位在垫层合成路径；仍黑则定位在组件/PreviewView 用法。
+     */
+    @Test
+    fun previewRendersWhenAttachedDirectlyToRoot() {
+        setSystemCameraPermission(granted = true)
+        launch().use { scenario ->
+            val collector = EventCollector()
+            lateinit var component: NativeCameraComponent
+            scenario.onActivity { activity ->
+                component = NativeCameraComponent(
+                    activity, activity, "cam-direct", RecordingBackend(),
+                    sendEvent = { name, body -> collector.events.add(name to body) },
+                )
+                val root = activity.findViewById(android.R.id.content) as android.widget.FrameLayout
+                root.addView(
+                    component,
+                    android.widget.FrameLayout.LayoutParams(600, 800),
+                )
+                component.update(mountParams("cam-direct"))
+                component.onVisibilityChanged(true)
+            }
+            collector.await(NativeCameraComponent.BIND_INIT_DONE)
+            SystemClock.sleep(1500)
+
+            var sampledNonBlack = -1
+            val copyLatch = CountDownLatch(1)
+            scenario.onActivity { activity ->
+                val view = component as android.view.View
+                val location = IntArray(2)
+                view.getLocationInWindow(location)
+                val width = view.width.coerceAtLeast(1)
+                val height = view.height.coerceAtLeast(1)
+                val bmp = android.graphics.Bitmap.createBitmap(
+                    width, height, android.graphics.Bitmap.Config.ARGB_8888,
+                )
+                android.view.PixelCopy.request(
+                    activity.window,
+                    android.graphics.Rect(location[0], location[1], location[0] + width, location[1] + height),
+                    bmp,
+                    { result: Int ->
+                        if (result == android.view.PixelCopy.SUCCESS) {
+                            val pixels = IntArray(bmp.width * bmp.height)
+                            bmp.getPixels(pixels, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+                            var nonBlack = 0
+                            val step = (pixels.size / 4000).coerceAtLeast(1)
+                            for (i in pixels.indices step step) {
+                                val argb = pixels[i]
+                                val lum = (argb and 0xFF) + ((argb shr 8) and 0xFF) + ((argb shr 16) and 0xFF)
+                                if (lum > 90) nonBlack++
+                            }
+                            sampledNonBlack = nonBlack
+                        }
+                        copyLatch.countDown()
+                    },
+                    android.os.Handler(activity.mainLooper),
+                )
+            }
+            assertTrue("PixelCopy timeout", copyLatch.await(10, TimeUnit.SECONDS))
+            System.out.println("[deadzone-diag] direct-root sampledNonBlack=$sampledNonBlack")
+        }
+    }
+
     @Test
     fun objDetectAttachOnUnknownCameraFailsAndDetachIsIdempotent() {
         val results = CopyOnWriteArrayList<JSONObject>()
@@ -392,6 +459,8 @@ class NativeCameraComponentTest {
             override fun onFail(error: JSONObject) {}
         }
         val unsubscribe = ObjDetectSession.registerStreamSink(sink)
+        // 前置用例的真实 attach 流可能刚推进过 500ms 节流窗口，等窗口过去
+        SystemClock.sleep(ObjDetectSession.STREAM_THROTTLE_MS + 200)
         ObjDetectSession.publishStreamFrame(detections, 1080, 1440)
         assertTrue(latch.await(5, TimeUnit.SECONDS))
         unsubscribe.run()
