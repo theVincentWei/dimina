@@ -329,7 +329,9 @@ internal object RperfNativeStats {
                     + " late_admit=" + lateAdmitNow
                     // [sdk-flush②] 原生快路合帧打点（road-hop 等走 GameTouchRelay 的 app 的
                     // touchmove 折叠证据；render rnd 行的 touch_* 只覆盖 DOM 回退路径）。
-                    + " touch_n=" + json.optInt("touch_n", 0)
+                    // touch_forwarded=实发 move 条数，touch_coalesced=合帧吞掉条数；
+                    // 两者相加=事件总量。
+                    + " touch_forwarded=" + json.optInt("touch_n", 0)
                     + " touch_coalesced=" + json.optLong("touch_coalesced_n", 0L))
             } catch (_: Throwable) {
             }
