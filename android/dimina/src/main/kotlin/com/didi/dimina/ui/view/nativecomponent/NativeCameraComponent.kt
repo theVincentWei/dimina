@@ -18,7 +18,6 @@ import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
 import androidx.camera.core.ZoomState
 import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.exifinterface.media.ExifInterface
 import androidx.lifecycle.DefaultLifecycleObserver
@@ -53,9 +52,10 @@ interface NativeCameraPage : LifecycleOwner {
 /**
  * `<camera>` 组件：CameraX 预览的同层渲染实现。
  *
- * presentation 交给页面 backend（WebViewUnderlayBackend 垫层合成，PreviewView 用
- * COMPATIBLE 模式即 TextureView 载体，与垫层/开洞合成兼容）；组件自身负责相机
- * 装配、运行时权限（scope.camera，拒绝回 binderror）、事件回传与 takePhoto/zoom。
+ * presentation 交给页面 backend（WebViewUnderlayBackend 垫层合成）；预览载体是手动供给的
+ * TextureView（见 [pendingSurfaceRequest] 说明），传感器旋转 + cover 裁切由
+ * [applyPreviewTransform] 用 `setTransform` 一步完成；组件自身负责相机装配、运行时权限
+ * （scope.camera，拒绝回 binderror）、事件回传与 takePhoto/zoom。
  *
  * 事件（经宿主 sendEvent → WebView postMessage → fe 按 msg.id 过滤）：
  *   bindinitdone {id, maxZoom}  相机绑定成功（maxZoom 来自 ZoomState，兜底 1）
@@ -142,17 +142,22 @@ class NativeCameraComponent(
     private var previewCropRect: android.graphics.Rect? = null
 
     // ------------------------------------------------------------------
-    // 调试桩：内容可控的假相机流（debug.dimina.cameraStub=1）
+    // 调试桩：内容可控的假相机流（debug.dimina.cameraStub=1）；
+    // 强制前摄（debug.dimina.cameraFront=1，无视组件参数绑前摄，验前摄旋转/镜像用）
     // ------------------------------------------------------------------
 
-    private fun cameraStubEnabled(): Boolean = try {
-        // SystemProperties 是隐藏 API，反射读；任何失败都当关（桩只在显式打开时生效）
+    /** 读 debug 系统属性（int）。SystemProperties 是隐藏 API，反射读；任何失败都当关。 */
+    private fun debugProp(name: String): Int = try {
         val sp = Class.forName("android.os.SystemProperties")
-        (sp.getMethod("getInt", String::class.java, Int::class.javaPrimitiveType)
-            .invoke(null, "debug.dimina.cameraStub", 0) as Int) == 1
+        sp.getMethod("getInt", String::class.java, Int::class.javaPrimitiveType)
+            .invoke(null, name, 0) as Int
     } catch (e: Throwable) {
-        false
+        0
     }
+
+    private fun cameraStubEnabled(): Boolean = debugProp("debug.dimina.cameraStub") == 1
+
+    private fun cameraFrontForced(): Boolean = debugProp("debug.dimina.cameraFront") == 1
 
     private val stubRunnable = object : Runnable {
         override fun run() {
@@ -169,12 +174,14 @@ class NativeCameraComponent(
 
     /**
      * 画一帧桩画面到预览 SurfaceTexture。**按传感器原始方向画**（横向 1600x1200），
-     * 图内文字是"躺着"的——正确的话经 transform 旋转 90° 后在屏幕上应该读得正。
-     * 标记设计（一眼判旋转对错）：
-     *   - 大字「TOP」在 buffer 右侧 → 旋转 90° 后应出现在屏幕**顶部**且字是正的
+     * 图内文字是"躺着"的——正确的话经 transform 顺时针旋转 90° 后在屏幕上应该读得正。
+     * 标记设计（一眼判旋转对错；CameraX rotationDegrees 是**顺时针**，2026-12-17 纠正了此前
+     * 按逆时针写的预期色表）：90° 顺时针 → buffer 左边落到屏幕顶、右边落到底、顶边落到右、底边落到左
+     *   - 大字「TOP」画在 buffer **左侧**（文字在 buffer 里先转 -90°）→ 屏幕应出现在**顶部**且字是正的
      *   - 四角色块：buffer 左上红 / 右上绿 / 右下蓝 / 左下黄
-     *     正确旋转 90° 后屏幕应为：左上绿 / 右上蓝 / 右下黄 / 左下红
-     *   - 红色对角线从 buffer 左上到右下 → 旋转后应从屏幕右上到左下
+     *     正确旋转 90° 后屏幕应为：左上黄 / 右上红 / 右下绿 / 左下蓝
+     *   - 红色对角线从 buffer 左上到右下 → 屏幕应从右上到左下
+     * 验证只能用**屏幕截图**（adb screencap）：TextureView.getBitmap 不含 transform，永远是原始色。
      */
     private fun drawStubFrame() {
         if (!previewTexture.isAvailable) return
@@ -185,8 +192,7 @@ class NativeCameraComponent(
         // lockCanvas 是 Surface 的能力，包一层 Surface 往同一个 SurfaceTexture 画
         val surface = android.view.Surface(st)
         try {
-            // 必须走硬件 canvas（API 26+）：lockCanvas 软件路径不应用 TextureView transform
-            // 也不触发 onSurfaceTextureUpdated，用它画桩验不出旋转/缩放（2026-12-17 实锤）。
+            // 走硬件 canvas（API 26+），与真相机一致走 GPU 合成路径
             val canvas = if (android.os.Build.VERSION.SDK_INT >= 26) {
                 surface.lockHardwareCanvas()
             } else {
@@ -210,51 +216,47 @@ class NativeCameraComponent(
                 p.style = android.graphics.Paint.Style.STROKE; p.strokeWidth = 16f
                 p.color = android.graphics.Color.GREEN
                 canvas.drawRect(8f, 8f, w - 8f, h - 8f, p)
-                // 大字 TOP 在 buffer 右侧中部（旋转 90° 后到屏幕顶部）
+                // 大字 TOP 在 buffer 左侧中部：文字先转 -90°（逆时针），经 transform 顺时针 90° = 屏幕上正向
                 val tp = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
                     color = android.graphics.Color.WHITE; textSize = 220f; textAlign = android.graphics.Paint.Align.CENTER
                 }
                 canvas.save()
-                canvas.rotate(90f, w * 0.72f, h * 0.5f) // 文字在 buffer 里先转 90°，经 transform 再转 90° = 屏幕上正向
-                canvas.drawText("TOP", w * 0.72f, h * 0.5f + 70f, tp)
+                canvas.rotate(-90f, w * 0.25f, h * 0.5f)
+                canvas.drawText("TOP", w * 0.25f, h * 0.5f + 70f, tp)
                 canvas.restore()
-                canvas.drawText("L", 120f, h * 0.5f, tp)   // buffer 左边
-                canvas.drawText("R", w - 120f, h * 0.5f, tp) // buffer 右边
+                canvas.save()
+                canvas.rotate(-90f, w * 0.75f, h * 0.5f)
+                canvas.drawText("BOT", w * 0.75f, h * 0.5f + 70f, tp)
+                canvas.restore()
             } finally {
                 surface.unlockCanvasAndPost(canvas)
                 surface.release()
             }
         } catch (e: Exception) {
-            android.util.Log.w("CameraTransform", "stub draw failed: ${e.message}")
+            android.util.Log.w(TAG_TRANSFORM, "stub draw failed: ${e.message}")
         }
     }
 
     /**
-     * centerCrop→FILL_CENTER（max 缩放居中裁切）/ fit→FIT_CENTER（min 缩放居中）。
+     * 预览变换——只用 TextureView.setTransform，一步完成「传感器旋转 + cover/fit」。
      *
-     * 算法对标 CameraX PreviewView.PreviewTransformation：
-     *   ① 拿 CameraX 的 cropRect（buffer 内的有效成像区）和 rotationDegrees（传感器→显示旋转）
-     *   ② 算出旋转后落在 View 上的「画面尺寸」（90/270 时宽高互换）
-     *   ③ 用 setPolyToPoly 把 cropRect 四角映射到 View 内居中的目标矩形（旋转在映射里完成）
+     * **坐标系语义（2026-12-17 真机实锤，此前几轮全踩在这里）**：TextureView 先把 buffer
+     * 非均匀拉伸到 View 尺寸（1600×1200 → 1080×811），setTransform 的矩阵作用在这个
+     * 「拉伸后」的 View 坐标系上（TextureView#draw → layer.setTransform →
+     * drawTextureLayer，layer 尺寸 = View 尺寸），**不是 buffer 像素坐标系**。所以
+     * setPolyToPoly 的源四角 = cropRect 四角 × (vw/bufW, vh/bufH)。之前直接拿 buffer 像素
+     * 当源点，等于把画面多缩一轮 view/buffer（0.675）：真机画面只剩右侧 729px 宽、
+     * 左侧 350px 黑边——与截图逐像素吻合。
      *
-     * 真机 P0 教训（2026-12-17）：之前直接拿 sensor 原始 1600×1200 算 scale 且 setTransform
-     * 整个替换，竖屏下画面只占 75% 宽、检测框整体飘位——根因是没处理 90° 旋转。
-     */
-    /**
-     * 预览变换——只用 TextureView.setTransform（buffer 像素 → View 坐标），一步完成旋转+cover。
-     *
-     * 为什么不用 View 级 rotation/scale（2026-12-17 桩画面实锤）：TextureView 内容通过
-     * SurfaceTexture 独立合成，View 级 rotation/scaleX/Y 只影响 View 的框、不变换内容
-     * （属性读回全对、像素探针证明内容原始方向、屏幕截图不转）。
-     *
-     * 为什么之前 setTransform「看起来不生效」：那时桩没调 applyPreviewTransform（桩不走
-     * CameraX surfaceProvider），验的是无 transform 画面——假结论。桩修好后 setTransform
-     * 是正确路径（CameraX 官方 PreviewTransformation 也是算矩阵给 TextureView）。
-     *
-     * 算法（setPolyToPoly 四角映射，旋转在映射里完成）：
+     * 算法对标 CameraX PreviewView.PreviewTransformation.getSurfaceToPreviewViewMatrix：
      *   ① 旋转后有效尺寸 ew×eh（90/270 时 crop 宽高互换）
-     *   ② cover：scale = max(vw/ew, vh/eh)，居中矩形 dw×dh @(dx,dy)
-     *   ③ crop 四角 → 旋转后对应的目标四角
+     *   ② cover：scale = max(vw/ew, vh/eh)，居中矩形 dw×dh @(dx,dy)；fit 取 min
+     *   ③ crop 四角（拉伸后坐标）→ 按 rotationDegrees 顺时针重排的目标四角，
+     *      setPolyToPoly 一次完成旋转+缩放+平移（纯仿射，四点映射无歧义）
+     *
+     * rotationDegrees 是 CameraX TransformationInfo 给的「顺时针转多少度画面正立」。
+     * 验证尺子：真机截图 / 桩画面截图。**TextureView.getBitmap 不含 transform**
+     * （走 layer.copyInto，永远是 buffer 原始方向），不能用它判断旋转对错。
      */
     private fun applyPreviewTransform() {
         if (!previewTexture.isAvailable) return
@@ -271,14 +273,20 @@ class NativeCameraComponent(
         val dh = eh * scale
         val dx = (vw - dw) / 2f
         val dy = (vh - dh) / 2f
-        // cropRect 四角（buffer 像素）：左上、右上、右下、左下
+        // buffer → View 的预拉伸比：源四角必须先换到「拉伸后」的 View 坐标系
+        val sx = vw / size.width.toFloat()
+        val sy = vh / size.height.toFloat()
+        // cropRect 四角（拉伸后坐标）：左上、右上、右下、左下
         val src = floatArrayOf(
-            crop.left.toFloat(), crop.top.toFloat(),
-            crop.right.toFloat(), crop.top.toFloat(),
-            crop.right.toFloat(), crop.bottom.toFloat(),
-            crop.left.toFloat(), crop.bottom.toFloat(),
+            crop.left * sx, crop.top * sy,
+            crop.right * sx, crop.top * sy,
+            crop.right * sx, crop.bottom * sy,
+            crop.left * sx, crop.bottom * sy,
         )
-        // 目标四角：按旋转角重排（90° 顺时针：buffer 左上→屏幕右上，依次）
+        // 目标四角：按 rotationDegrees 顺时针重排（90°：buffer 左上→屏幕右上，右上→右下，依次）。
+        // （2026-12-17 真机实拍闭环：曾对调成逆时针，用户杯子横躺，撤回；dumpsys「后摄
+        // Orientation:90 = 顺时针」与 CameraX PreviewTransformation.postRotate 正角度=顺时针
+        // 一致，桩截图（TOP 字在顶、绿框贴左右缘）与用户实物实拍均以此为准。）
         val dst = when (previewRotationDegrees) {
             90 -> floatArrayOf(dx + dw, dy, dx + dw, dy + dh, dx, dy + dh, dx, dy)
             180 -> floatArrayOf(dx + dw, dy + dh, dx, dy + dh, dx, dy, dx + dw, dy)
@@ -292,18 +300,13 @@ class NativeCameraComponent(
         previewTexture.rotation = 0f
         previewTexture.scaleX = 1f
         previewTexture.scaleY = 1f
-        android.util.Log.i("CameraTransform", "buf=${size.width}x${size.height} rot=$previewRotationDegrees eff=${ew.toInt()}x${eh.toInt()} view=${previewTexture.width}x${previewTexture.height} scale=$scale")
-        previewTexture.post {
-            val bmp = previewTexture.getBitmap(540, 405) ?: return@post
-            fun px(x: Int, y: Int): String { val c = bmp.getPixel(x, y); return when {
-                android.graphics.Color.red(c) > 180 && android.graphics.Color.green(c) < 100 -> "红"
-                android.graphics.Color.green(c) > 180 && android.graphics.Color.red(c) < 100 -> "绿"
-                android.graphics.Color.blue(c) > 180 && android.graphics.Color.red(c) < 100 -> "蓝"
-                android.graphics.Color.red(c) > 180 && android.graphics.Color.green(c) > 180 -> "黄"
-                else -> "深" } }
-            val s = 30
-            android.util.Log.i("CameraTransform", "probe 左上=${px(s, s)} 右上=${px(bmp.width - s, s)} 右下=${px(bmp.width - s, bmp.height - s)} 左下=${px(s, bmp.height - s)} | 应为 绿/蓝/黄/红")
-        }
+        android.util.Log.d(
+            TAG_TRANSFORM,
+            "buf=${size.width}x${size.height} crop=${crop.left},${crop.top},${crop.right},${crop.bottom} " +
+                "rot=$previewRotationDegrees eff=${ew.toInt()}x${eh.toInt()} " +
+                "view=${previewTexture.width}x${previewTexture.height} scale=$scale " +
+                "dst=${dx.toInt()},${dy.toInt()}-${(dx + dw).toInt()},${(dy + dh).toInt()} ${if (centerCrop) "cover" else "fit"}",
+        )
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -488,7 +491,11 @@ class NativeCameraComponent(
             bindStarted = false
             camera = null
             previewResolution = android.util.Size(1600, 1200)
-            previewRotationDegrees = 90
+            // 桩旋转角默认 90（后摄）；debug.dimina.cameraStubRot=270 可模拟前摄（逆时针 90°）
+            previewRotationDegrees = when (debugProp("debug.dimina.cameraStubRot")) {
+                90, 180, 270 -> debugProp("debug.dimina.cameraStubRot")
+                else -> 90
+            }
             previewCropRect = android.graphics.Rect(0, 0, 1600, 1200)
             stubRenderLoop()
             // 桩不经过 CameraX 的 surfaceProvider → provideSurface → applyPreviewTransform，
@@ -520,7 +527,7 @@ class NativeCameraComponent(
                 val capture = buildCapture().also { it.targetRotation = rotation }
 
                 provider.unbindAll()
-                val selector = if (devicePosition == "front") {
+                val selector = if (cameraFrontForced() || devicePosition == "front") {
                     CameraSelector.DEFAULT_FRONT_CAMERA
                 } else {
                     CameraSelector.DEFAULT_BACK_CAMERA
@@ -536,6 +543,14 @@ class NativeCameraComponent(
                 boundOnce = true
                 bound.cameraInfo.zoomState?.observe(page, zoomStateObserver)
                 bound.cameraInfo.cameraState?.observe(page, cameraStateObserver)
+                // 旋转角兜底（2026-12-17 用户设备实锤）：预览方向只依赖 TransformationInfo
+                // listener，个别设备/时序下 listener 不回调或首帧前才回调，画面就是未旋转的
+                // 原始 buffer（横躺）。bind 成功即用 CameraInfo 的传感器旋转角先转正，listener
+                // 回调后再以官方值为准修正（含 cropRect）。两值相同则无副作用。
+                // 换摄重绑时清掉上一颗摄头的 cropRect，避免用旧裁切区算 transform。
+                previewCropRect = null
+                previewRotationDegrees = bound.cameraInfo.getSensorRotationDegrees(rotation)
+                applyPreviewTransform()
                 applyFlash()
                 reportInitIfNeeded()
                 // ZoomState 是异步流：个别设备首值迟滞，兜底补发 initdone。
@@ -829,6 +844,7 @@ class NativeCameraComponent(
 
     companion object {
         private const val TAG = "NativeCameraComponent"
+        private const val TAG_TRANSFORM = "CameraTransform"
         const val CAMERA_TYPE = "native/camera"
 
         /** 组件 mount 使用的 Android 权限（与 objdetect live 共用 CAMERA 权限声明）。 */

@@ -113,7 +113,7 @@ Dimina 的 render runtime 使用 Vue，但模板编译器和组件 runtime 会�
 
 - 该列表包含运行时内置组件，以及编译期支持的 WXML 模板标签（如 `slot`、`template`、`wxs`、`include`、`import`）。
 - `map` 提供基于宿主 provider 的基础能力。Android / iOS / Harmony 可选接入高德原生 SDK，Web 使用高德 JS API；需要注册 provider、配置平台 Key 和隐私授权。详见[地图接入](./Map-Integration.md)。
-- 同层渲染组件 `video` 已支持 Android / iOS / Harmony；`camera` 已支持 Android（CameraX PreviewView 垫层合成，CameraContext 支持 `takePhoto` / `zoom`，并可为 `dsh-objdetect` attach 检测提供帧源，见下文 [dshObjDetect](#宿主扩展模块dshobjdetect原生摄像头--ai-物体识别)）。
+- 同层渲染组件 `video` 已支持 Android / iOS / Harmony；`camera` 已支持 Android（CameraX 手动 TextureView 供给 + `setTransform` 垫层合成，CameraContext 支持 `takePhoto` / `zoom`，并可为 `dsh-objdetect` attach 检测提供帧源，见下文 [dshObjDetect](#宿主扩展模块dshobjdetect原生摄像头--ai-物体识别)）。
 - tabBar 已支持 Android / iOS / Harmony。
 
 ### Android 同层渲染限制
@@ -945,6 +945,19 @@ live 页关闭或 attach 解绑即源头停流；`wx.extOffBridge` 或小程序�
 - 同层渲染 `<camera>` 组件已支持（Android，`native/camera`）；live 仍是独立原生页，
   页面内嵌识别走 attach 模式。`<camera>` 组件属性与事件见上文组件列表说明。
 - TFLite Task Library + EfficientDet-Lite0 int8 + CameraX 使宿主 APK 增量约 7MB。
+- 低特征输入的置信度虚高（2026-12-17 真机实测）：镜头被盖住、画面近乎全黑（像素 p99≈12）
+  时，Lite0 仍会持续输出「马克杯 94%」「椅子 84%」这类高置信度假阳性，框位置逐帧稳定。
+  attach/live 流的置信度不能单独当作「画面里确实有物体」的依据，业务侧需要结合亮度、
+  连续帧一致性或二次确认来过滤；模型侧的缓解（输入亮度门限/低光下的置信度校准）待单独处理。
+- `<camera>` 预览的方向与裁切：Android 端按 CameraX `TransformationInfo` 的
+  `rotationDegrees`（顺时针）+ `cropRect` 做旋转和 cover 裁切，bind 成功后先用
+  `CameraInfo.getSensorRotationDegrees` 兜底转正（防 listener 不回调时画面横躺）。竖屏下
+  后摄 rot=90、前摄 rot=270 均已真机验证满宽无黑边。attach 流的检测框按「检测帧 → cover
+  映射到容器」换算，与预览同一旋转源；若某设备的 HAL 对前摄预览流做了水平镜像，框会左右
+  对调，需在 boxmap 同步翻转——真机实拍前摄时需顺带确认这一点。
+- 验证尺子：`TextureView.getBitmap` 不含 `setTransform`（走 layer.copyInto），只能用
+  `adb screencap` 或桩画面（`debug.dimina.cameraStub=1`，`debug.dimina.cameraStubRot`
+  可设 270 模拟前摄，`debug.dimina.cameraFront=1` 强制绑前摄）判断旋转对错。
 
 #### 推理引擎：COCO 80 类细粒度标签（已切换，格式坑实测结论防重踩）
 
