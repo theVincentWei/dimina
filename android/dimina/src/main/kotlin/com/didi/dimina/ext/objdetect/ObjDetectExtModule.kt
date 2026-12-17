@@ -477,6 +477,9 @@ internal object ObjDetectSession {
      *  SHA256 8c87f7291db2dfcd663a3ebc7b92c609b55b2be13736d280221b4468353cb4fa。 */
     internal const val MODEL_ASSET_PATH = "efficientdet_lite0_int8.tflite"
 
+    /** EfficientDet labelmap 的空槽占位文本（COCO 90 槽里 @11 与 81–89）；命中即丢弃该检测。 */
+    internal const val LABELMAP_EMPTY_SLOT = "???"
+
     /**
      * COCO 80 类自定义模型开关：已开。EfficientDet-Lite0 int8（Kaggle 官方 + 注入
      * metadata）为 Model Maker DetectionPostProcess 4 输出格式，标签 90 槽内嵌
@@ -587,7 +590,8 @@ internal object ObjDetectSession {
 
     /**
      * 中文映射：COCO 90 槽中英对照（基准：EfficientDet-Lite0 内嵌 labelmap.txt 90 行，
-     * HF litert-community 镜像逐行核对）。`???` 为模型空槽位，映射「未知」；
+     * HF litert-community 镜像逐行核对）。`???` 为模型空槽位——Task 路径已在
+     * [fromTaskDetection] 丢弃，这里仍防御性映射「未知」；
      * 未命中键回退英文原文；STREAM_MODE 首帧可能空标签，detectedObjectJson 有回退兜底。
      */
     internal fun zhLabelOf(labelText: String): String {
@@ -753,7 +757,7 @@ internal class TaskLibDetector(
 
     override fun detect(bitmap: Bitmap): List<ObjDetectResult> = detectWithFallback(
         singleFrame = true,
-        taskCall = { detector.detect(TensorImage.fromBitmap(bitmap)).map(::fromTaskDetection) },
+        taskCall = { detector.detect(TensorImage.fromBitmap(bitmap)).mapNotNull(::fromTaskDetection) },
         fallbackCall = { fb -> fb.detect(bitmap) },
     )
 
@@ -767,7 +771,7 @@ internal class TaskLibDetector(
                 // 后再还帧）。
                 val mlImage: MlImage = MediaMlImageBuilder(image).setRotation(rotationDegrees).build()
                 try {
-                    detector.detect(mlImage).map(::fromTaskDetection)
+                    detector.detect(mlImage).mapNotNull(::fromTaskDetection)
                 } finally {
                     mlImage.close()
                 }
@@ -801,13 +805,21 @@ internal class MlKitDetector(private val detector: ObjectDetector) : ObjDetector
     override fun close() = detector.close()
 }
 
-/** Task Library Detection → 统一中间表示（无分类时 label 置空串走兜底）。 */
-private fun fromTaskDetection(detection: org.tensorflow.lite.task.vision.detector.Detection): ObjDetectResult {
-    val category = detection.categories.maxByOrNull { it.score }
+/**
+ * Task Library Detection → 统一中间表示。labelmap 空槽（`???`）或无标签的检测直接丢弃
+ * （返回 null，调用方 mapNotNull）。真机实锤（2026-12-17）：Lite0 会在背景/低特征区域给
+ * 空槽类别打出 52% 这类过阈值的分，之前被 zhLabelOf 映射成「未知」输出成稳定的假阳性框
+ * （「未知 52%，label=???」）——空槽不是类别，不能当检测结果输出。score 阈值本身已是 0.5
+ * （[buildDetector] 默认），问题不在阈值而在空槽标签没被过滤。
+ */
+private fun fromTaskDetection(detection: org.tensorflow.lite.task.vision.detector.Detection): ObjDetectResult? {
+    val category = detection.categories.maxByOrNull { it.score } ?: return null
+    val label = category.label.trim()
+    if (label.isEmpty() || label == ObjDetectSession.LABELMAP_EMPTY_SLOT) return null
     return ObjDetectResult(
         box = detection.boundingBox,
-        label = category?.label ?: "",
-        score = category?.score ?: 1f,
+        label = label,
+        score = category.score,
         trackingId = null,
     )
 }
