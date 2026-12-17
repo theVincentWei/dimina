@@ -126,29 +126,66 @@ class NativeCameraComponent(
     private fun provideSurface(request: androidx.camera.core.SurfaceRequest, st: android.graphics.SurfaceTexture) {
         previewResolution = request.resolution
         st.setDefaultBufferSize(request.resolution.width, request.resolution.height)
+        // CameraX 官方入口：旋转角 + cropRect 从 TransformationInfo 拿（对标 PreviewView
+        // 的 PreviewTransformation），这是传感器→显示方向的唯一事实源，不能自己猜。
+        request.setTransformationInfoListener(mainExecutor) { info ->
+            previewRotationDegrees = info.rotationDegrees
+            previewCropRect = info.cropRect
+            applyPreviewTransform()
+        }
         applyPreviewTransform()
         val surface = android.view.Surface(st)
         request.provideSurface(surface, mainExecutor) { surface.release() }
     }
 
-    /** centerCrop→FILL_CENTER（max 缩放居中裁切）/ fit→FIT_CENTER（min 缩放居中）。 */
+    private var previewRotationDegrees: Int = 0
+    private var previewCropRect: android.graphics.Rect? = null
+
+    /**
+     * centerCrop→FILL_CENTER（max 缩放居中裁切）/ fit→FIT_CENTER（min 缩放居中）。
+     *
+     * 算法对标 CameraX PreviewView.PreviewTransformation：
+     *   ① 拿 CameraX 的 cropRect（buffer 内的有效成像区）和 rotationDegrees（传感器→显示旋转）
+     *   ② 算出旋转后落在 View 上的「画面尺寸」（90/270 时宽高互换）
+     *   ③ 用 setPolyToPoly 把 cropRect 四角映射到 View 内居中的目标矩形（旋转在映射里完成）
+     *
+     * 真机 P0 教训（2026-12-17）：之前直接拿 sensor 原始 1600×1200 算 scale 且 setTransform
+     * 整个替换，竖屏下画面只占 75% 宽、检测框整体飘位——根因是没处理 90° 旋转。
+     */
     private fun applyPreviewTransform() {
         if (!previewTexture.isAvailable) return
         val size = previewResolution ?: return
         val vw = previewTexture.width.toFloat()
         val vh = previewTexture.height.toFloat()
         if (vw <= 0f || vh <= 0f) return
-        val scale = if (centerCrop) {
-            maxOf(vw / size.width, vh / size.height)
-        } else {
-            minOf(vw / size.width, vh / size.height)
+        val crop = previewCropRect ?: android.graphics.Rect(0, 0, size.width, size.height)
+        val swap = previewRotationDegrees == 90 || previewRotationDegrees == 270
+        // 旋转后画面在 View 上的有效尺寸
+        val ew = if (swap) crop.height().toFloat() else crop.width().toFloat()
+        val eh = if (swap) crop.width().toFloat() else crop.height().toFloat()
+        val scale = if (centerCrop) maxOf(vw / ew, vh / eh) else minOf(vw / ew, vh / eh)
+        val dw = ew * scale
+        val dh = eh * scale
+        val dx = (vw - dw) / 2f
+        val dy = (vh - dh) / 2f
+        // 源：cropRect 四角（buffer 坐标）；目标：View 内居中矩形，按旋转角排列角点
+        val src = floatArrayOf(
+            crop.left.toFloat(), crop.top.toFloat(),
+            crop.right.toFloat(), crop.top.toFloat(),
+            crop.right.toFloat(), crop.bottom.toFloat(),
+            crop.left.toFloat(), crop.bottom.toFloat(),
+        )
+        // 目标四角：未旋转时 (dx,dy)(dx+dw,dy)(dx+dw,dy+dh)(dx,dy+dh)；
+        // 旋转 90° 时源的第一角（buffer 左上）落到 View 的右上，依次顺时针排列。
+        val dst = when (previewRotationDegrees) {
+            90 -> floatArrayOf(dx + dw, dy, dx + dw, dy + dh, dx, dy + dh, dx, dy)
+            180 -> floatArrayOf(dx + dw, dy + dh, dx, dy + dh, dx, dy, dx + dw, dy)
+            270 -> floatArrayOf(dx, dy + dh, dx, dy, dx + dw, dy, dx + dw, dy + dh)
+            else -> floatArrayOf(dx, dy, dx + dw, dy, dx + dw, dy + dh, dx, dy + dh)
         }
         val matrix = android.graphics.Matrix()
-        matrix.setScale(scale, scale)
-        matrix.postTranslate(
-            (vw - size.width * scale) / 2f,
-            (vh - size.height * scale) / 2f,
-        )
+        matrix.setPolyToPoly(src, 0, dst, 0, 4)
+        android.util.Log.i("CameraTransform", "buf=${size.width}x${size.height} crop=${crop} rot=$previewRotationDegrees eff=${ew.toInt()}x${eh.toInt()} view=${previewTexture.width}x${previewTexture.height} scale=$scale")
         previewTexture.setTransform(matrix)
     }
 
