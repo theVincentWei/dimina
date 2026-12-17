@@ -127,9 +127,28 @@ class NativeCameraComponent(
         previewResolution = request.resolution
         st.setDefaultBufferSize(request.resolution.width, request.resolution.height)
         // CameraX 官方入口：旋转角 + cropRect 从 TransformationInfo 拿（对标 PreviewView
-        // 的 PreviewTransformation），这是传感器→显示方向的唯一事实源，不能自己猜。
+        // 的 PreviewTransformation），这是传感器→显示方向的事实源。
+        //
+        // 过期信息防线（2026-12-17 RMX1991 日志实锤）：listener 的**首个回调**可能带上一颗摄头
+        // 的旧旋转角（后摄先回 270 再回 90）。CameraX 的 rotationDegrees 与
+        // cameraInfo.getSensorRotationDegrees(targetRotation) 同源同义（传感器旋正到目标方向
+        // 所需顺时针角度），终态必相等；不等的回调即过期信息，直接忽略（后续正确回调会补上），
+        // 避免把兜底已转正的画面再转错。
         request.setTransformationInfoListener(mainExecutor) { info ->
+            val expected = camera?.cameraInfo?.getSensorRotationDegrees(displayRotation())
+            android.util.Log.i(
+                TAG_TRANSFORM,
+                "listenerRot=${info.rotationDegrees} cameraInfoRot=$expected crop=${info.cropRect}",
+            )
+            if (expected != null && info.rotationDegrees != expected) {
+                android.util.Log.w(
+                    TAG_TRANSFORM,
+                    "ignore stale transformation info: listenerRot=${info.rotationDegrees} != cameraInfoRot=$expected",
+                )
+                return@setTransformationInfoListener
+            }
             previewRotationDegrees = info.rotationDegrees
+            listenerRot = info.rotationDegrees
             previewCropRect = info.cropRect
             applyPreviewTransform()
         }
@@ -140,6 +159,108 @@ class NativeCameraComponent(
 
     private var previewRotationDegrees: Int = 0
     private var previewCropRect: android.graphics.Rect? = null
+
+    // ------------------------------------------------------------------
+    // 诊断角标（2026-12-17 用户设备「横竖反」排查用：那台机连不上 adb，只能靠截图取证。
+    // 定案后把 SHOW_TRANSFORM_DIAG 置 false 或整段删除。）
+    // ------------------------------------------------------------------
+
+    private var fallbackRot: Int? = null
+    private var listenerRot: Int? = null
+    private var lastAppliedRot: Int? = null
+
+    private val diagText = android.widget.TextView(context).apply {
+        textSize = 9f
+        setTextColor(android.graphics.Color.WHITE)
+        setBackgroundColor(0xCC000000.toInt())
+        setPadding(8, 4, 8, 4)
+    }
+
+    /**
+     * 迷你 TextureView 探针：按 buffer 原始方向画「左上红块 + 预转 -90° 的 F」，再用与预览
+     * 完全相同的 setPolyToPoly 顺时针转 90°。设备尊重 TextureView.setTransform 时：红块在
+     * 探针**右上**、F 正立；不尊重时：红块在**左上**、F 侧躺。一张截图即可判定那台机的
+     * transform 到底有没有落到画面上。
+     */
+    private val diagProbe = android.view.TextureView(context).apply {
+        surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(st: android.graphics.SurfaceTexture, w: Int, h: Int) =
+                drawProbeFrame(st, w, h)
+
+            override fun onSurfaceTextureSizeChanged(st: android.graphics.SurfaceTexture, w: Int, h: Int) =
+                drawProbeFrame(st, w, h)
+
+            override fun onSurfaceTextureDestroyed(st: android.graphics.SurfaceTexture): Boolean = true
+
+            override fun onSurfaceTextureUpdated(st: android.graphics.SurfaceTexture) = Unit
+        }
+    }
+
+    private fun drawProbeFrame(st: android.graphics.SurfaceTexture, w: Int, h: Int) {
+        if (w <= 0 || h <= 0) return
+        val bw = 160
+        val bh = 120
+        st.setDefaultBufferSize(bw, bh)
+        val surface = android.view.Surface(st)
+        try {
+            val canvas = if (android.os.Build.VERSION.SDK_INT >= 26) {
+                surface.lockHardwareCanvas()
+            } else {
+                surface.lockCanvas(null)
+            } ?: run { surface.release(); return }
+            try {
+                canvas.drawColor(android.graphics.Color.rgb(40, 40, 40))
+                val p = android.graphics.Paint()
+                p.color = android.graphics.Color.RED
+                canvas.drawRect(0f, 0f, 40f, 40f, p)
+                val tp = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                    color = android.graphics.Color.WHITE; textSize = 80f; textAlign = android.graphics.Paint.Align.CENTER
+                }
+                canvas.save()
+                canvas.rotate(-90f, bw * 0.5f, bh * 0.5f)
+                canvas.drawText("F", bw * 0.5f, bh * 0.5f + 28f, tp)
+                canvas.restore()
+            } finally {
+                surface.unlockCanvasAndPost(canvas)
+                surface.release()
+            }
+        } catch (e: Exception) {
+            android.util.Log.w(TAG_TRANSFORM, "probe draw failed: ${e.message}")
+        }
+        // 与 applyPreviewTransform 同一套数学：拉伸后坐标 → 顺时针 90° 的 cover 矩形
+        val sx = w.toFloat() / bw
+        val sy = h.toFloat() / bh
+        val swap = true
+        val ew = if (swap) bh.toFloat() else bw.toFloat()
+        val eh = if (swap) bw.toFloat() else bh.toFloat()
+        val scale = maxOf(w / ew, h / eh)
+        val dw = ew * scale
+        val dh = eh * scale
+        val dx = (w - dw) / 2f
+        val dy = (h - dh) / 2f
+        val src = floatArrayOf(0f, 0f, bw * sx, 0f, bw * sx, bh * sy, 0f, bh * sy)
+        val dst = floatArrayOf(dx + dw, dy, dx + dw, dy + dh, dx, dy + dh, dx, dy)
+        diagProbe.setTransform(android.graphics.Matrix().apply { setPolyToPoly(src, 0, dst, 0, 4) })
+    }
+
+    private fun appVersionLabel(): String = try {
+        val pi = context.packageManager.getPackageInfo(context.packageName, 0)
+        val code = if (android.os.Build.VERSION.SDK_INT >= 28) pi.longVersionCode else pi.versionCode.toLong()
+        "${pi.versionName}($code)"
+    } catch (e: Exception) {
+        "?"
+    }
+
+    private fun updateDiag() {
+        if (!SHOW_TRANSFORM_DIAG) return
+        diagText.text =
+            "app=${appVersionLabel()} model=${android.os.Build.MODEL} sdk=${android.os.Build.VERSION.SDK_INT}\n" +
+                "disp=${page.cameraDisplayRotation()} cfg=${resources.configuration.orientation} " +
+                "sensor0=${camera?.cameraInfo?.getSensorRotationDegrees(android.view.Surface.ROTATION_0)}\n" +
+                "fallback=$fallbackRot listener=$listenerRot final=$lastAppliedRot\n" +
+                "buf=${previewResolution?.width}x${previewResolution?.height} " +
+                "view=${previewTexture.width}x${previewTexture.height} avail=${previewTexture.isAvailable}"
+    }
 
     // ------------------------------------------------------------------
     // 调试桩：内容可控的假相机流（debug.dimina.cameraStub=1）；
@@ -259,6 +380,7 @@ class NativeCameraComponent(
      * （走 layer.copyInto，永远是 buffer 原始方向），不能用它判断旋转对错。
      */
     private fun applyPreviewTransform() {
+        updateDiag()
         if (!previewTexture.isAvailable) return
         val size = previewResolution ?: return
         val vw = previewTexture.width.toFloat()
@@ -296,6 +418,7 @@ class NativeCameraComponent(
         val m = android.graphics.Matrix()
         m.setPolyToPoly(src, 0, dst, 0, 4)
         previewTexture.setTransform(m)
+        lastAppliedRot = previewRotationDegrees
         // View 级变换清零（之前实验残留，必须归零否则叠加）
         previewTexture.rotation = 0f
         previewTexture.scaleX = 1f
@@ -369,6 +492,20 @@ class NativeCameraComponent(
             previewTexture,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER),
         )
+        if (SHOW_TRANSFORM_DIAG) {
+            addView(
+                diagText,
+                LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START).apply {
+                    topMargin = 8; leftMargin = 8
+                },
+            )
+            addView(
+                diagProbe,
+                LayoutParams(90, 120, Gravity.TOP or Gravity.END).apply {
+                    topMargin = 8; rightMargin = 8
+                },
+            )
+        }
         page.lifecycle.addObserver(this)
         ensurePermission()
     }
@@ -550,6 +687,12 @@ class NativeCameraComponent(
                 // 换摄重绑时清掉上一颗摄头的 cropRect，避免用旧裁切区算 transform。
                 previewCropRect = null
                 previewRotationDegrees = bound.cameraInfo.getSensorRotationDegrees(rotation)
+                fallbackRot = previewRotationDegrees
+                android.util.Log.i(
+                    TAG_TRANSFORM,
+                    "fallbackRot=$previewRotationDegrees displayRot=$rotation " +
+                        "lensFacing=${bound.cameraInfo.lensFacing} selector=${if (devicePosition == "front") "front" else "back"}",
+                )
                 applyPreviewTransform()
                 applyFlash()
                 reportInitIfNeeded()
@@ -845,6 +988,9 @@ class NativeCameraComponent(
     companion object {
         private const val TAG = "NativeCameraComponent"
         private const val TAG_TRANSFORM = "CameraTransform"
+
+        /** 诊断角标开关：用户设备方向定案后置 false（或删掉诊断段）。 */
+        private const val SHOW_TRANSFORM_DIAG = true
         const val CAMERA_TYPE = "native/camera"
 
         /** 组件 mount 使用的 Android 权限（与 objdetect live 共用 CAMERA 权限声明）。 */
