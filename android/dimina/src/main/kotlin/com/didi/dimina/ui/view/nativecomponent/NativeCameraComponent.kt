@@ -126,29 +126,28 @@ class NativeCameraComponent(
     private fun provideSurface(request: androidx.camera.core.SurfaceRequest, st: android.graphics.SurfaceTexture) {
         previewResolution = request.resolution
         st.setDefaultBufferSize(request.resolution.width, request.resolution.height)
-        // CameraX 官方入口：旋转角 + cropRect 从 TransformationInfo 拿（对标 PreviewView
-        // 的 PreviewTransformation），这是传感器→显示方向的事实源。
-        //
-        // 过期信息防线（2026-12-17 RMX1991 日志实锤）：listener 的**首个回调**可能带上一颗摄头
-        // 的旧旋转角（后摄先回 270 再回 90）。CameraX 的 rotationDegrees 与
-        // cameraInfo.getSensorRotationDegrees(targetRotation) 同源同义（传感器旋正到目标方向
-        // 所需顺时针角度），终态必相等；不等的回调即过期信息，直接忽略（后续正确回调会补上），
-        // 避免把兜底已转正的画面再转错。
+        // CameraX 官方入口：旋转角 + cropRect 从 TransformationInfo 拿。角度换算**完全对标**
+        // CameraX PreviewView 的 PreviewTransformation.getRemainingRotationDegrees()：
+        //   · 摄像头自身未做变换（普通机器）：rot = info.rotationDegrees（传感器→目标方向顺时针角）
+        //   · 摄像头已自带变换（hasCameraTransform=true，HAL 已把帧转正，如 vivo V2458A）：
+        //     rot = -目标显示旋转角 —— 竖屏下 = 0，**不能再按 rotationDegrees 转一次**
+        // 以最后一次回调为准（CameraX 会先送一条过渡态再送终态，RMX1991 日志实锤
+        // 后摄先回 270 再回 90），不做任何"过期过滤"——2026-12-17 用户设备实锤：按
+        // cameraInfo 过滤掉 270 把 HAL 已转正的帧又转了 90°，画面横躺。
         request.setTransformationInfoListener(mainExecutor) { info ->
-            val expected = camera?.cameraInfo?.getSensorRotationDegrees(displayRotation())
+            transformationInfoReceived = true
+            val remaining = if (info.hasCameraTransform()) {
+                within360(-surfaceRotationToDegrees(info.targetRotation))
+            } else {
+                info.rotationDegrees
+            }
+            listenerRot = "${info.rotationDegrees}${if (info.hasCameraTransform()) "/ht" else ""}->${remaining}"
             android.util.Log.i(
                 TAG_TRANSFORM,
-                "listenerRot=${info.rotationDegrees} cameraInfoRot=$expected crop=${info.cropRect}",
+                "listenerRot=${info.rotationDegrees} hasCameraTransform=${info.hasCameraTransform()} " +
+                    "target=${info.targetRotation} remaining=$remaining crop=${info.cropRect}",
             )
-            if (expected != null && info.rotationDegrees != expected) {
-                android.util.Log.w(
-                    TAG_TRANSFORM,
-                    "ignore stale transformation info: listenerRot=${info.rotationDegrees} != cameraInfoRot=$expected",
-                )
-                return@setTransformationInfoListener
-            }
-            previewRotationDegrees = info.rotationDegrees
-            listenerRot = info.rotationDegrees
+            previewRotationDegrees = remaining
             previewCropRect = info.cropRect
             applyPreviewTransform()
         }
@@ -156,6 +155,17 @@ class NativeCameraComponent(
         val surface = android.view.Surface(st)
         request.provideSurface(surface, mainExecutor) { surface.release() }
     }
+
+    private var transformationInfoReceived = false
+
+    private fun surfaceRotationToDegrees(rotation: Int): Int = when (rotation) {
+        android.view.Surface.ROTATION_90 -> 90
+        android.view.Surface.ROTATION_180 -> 180
+        android.view.Surface.ROTATION_270 -> 270
+        else -> 0
+    }
+
+    private fun within360(degrees: Int): Int = ((degrees % 360) + 360) % 360
 
     private var previewRotationDegrees: Int = 0
     private var previewCropRect: android.graphics.Rect? = null
@@ -166,7 +176,7 @@ class NativeCameraComponent(
     // ------------------------------------------------------------------
 
     private var fallbackRot: Int? = null
-    private var listenerRot: Int? = null
+    private var listenerRot: String? = null
     private var lastAppliedRot: Int? = null
 
     private val diagText = android.widget.TextView(context).apply {
@@ -680,20 +690,22 @@ class NativeCameraComponent(
                 boundOnce = true
                 bound.cameraInfo.zoomState?.observe(page, zoomStateObserver)
                 bound.cameraInfo.cameraState?.observe(page, cameraStateObserver)
-                // 旋转角兜底（2026-12-17 用户设备实锤）：预览方向只依赖 TransformationInfo
-                // listener，个别设备/时序下 listener 不回调或首帧前才回调，画面就是未旋转的
-                // 原始 buffer（横躺）。bind 成功即用 CameraInfo 的传感器旋转角先转正，listener
-                // 回调后再以官方值为准修正（含 cropRect）。两值相同则无副作用。
+                // 旋转角兜底：预览方向以 TransformationInfo listener 的终态为准（见 provideSurface）。
+                // listener 在两台真机上都稳定回调，这里只防「始终不回调」的极端设备：bind 后
+                // 600ms 仍未收到任何回调，才用 CameraInfo 的传感器旋转角先把画面转正。
+                // **不能**在 bind 时立即兜底，也不能用 cameraInfo 值去过滤 listener 回调——
+                // HAL 自带变换的机器（vivo V2458A）listener 给的才是对的，cameraInfo 值会多转 90°。
                 // 换摄重绑时清掉上一颗摄头的 cropRect，避免用旧裁切区算 transform。
                 previewCropRect = null
-                previewRotationDegrees = bound.cameraInfo.getSensorRotationDegrees(rotation)
-                fallbackRot = previewRotationDegrees
-                android.util.Log.i(
-                    TAG_TRANSFORM,
-                    "fallbackRot=$previewRotationDegrees displayRot=$rotation " +
-                        "lensFacing=${bound.cameraInfo.lensFacing} selector=${if (devicePosition == "front") "front" else "back"}",
-                )
-                applyPreviewTransform()
+                transformationInfoReceived = false
+                mainHandler.postDelayed({
+                    if (!released && camera != null && !transformationInfoReceived) {
+                        previewRotationDegrees = camera!!.cameraInfo.getSensorRotationDegrees(rotation)
+                        fallbackRot = previewRotationDegrees
+                        android.util.Log.i(TAG_TRANSFORM, "fallbackRot=$previewRotationDegrees displayRot=$rotation")
+                        applyPreviewTransform()
+                    }
+                }, TRANSFORM_FALLBACK_MS)
                 applyFlash()
                 reportInitIfNeeded()
                 // ZoomState 是异步流：个别设备首值迟滞，兜底补发 initdone。
@@ -1001,6 +1013,7 @@ class NativeCameraComponent(
         const val BIND_STOP = "bindstop"
 
         private const val BIND_RETRY_DELAY_MS = 400L
+        private const val TRANSFORM_FALLBACK_MS = 600L
         private const val INIT_FALLBACK_MS = 600L
         private const val PHOTO_JPEG_QUALITY_NORMAL = 85
         private const val PHOTO_JPEG_QUALITY_LOW = 60
