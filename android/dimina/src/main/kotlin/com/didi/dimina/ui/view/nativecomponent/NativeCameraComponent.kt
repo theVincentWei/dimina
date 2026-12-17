@@ -115,6 +115,12 @@ class NativeCameraComponent(
 
     private val previewTexture = android.view.TextureView(context).apply {
         surfaceTextureListener = surfaceListener
+        // View 尺寸变化（rect 更新/比例切换）不触发 onSurfaceTextureSizeChanged（那是
+        // SurfaceTexture 缓冲尺寸的回调），必须在 View 布局完成后重算 transform，否则
+        // transform 按旧尺寸算、画面和容器错位（真机实锤：预览未占满 + 检测框飘位）。
+        addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            post { applyPreviewTransform() }
+        }
     }
 
     private fun provideSurface(request: androidx.camera.core.SurfaceRequest, st: android.graphics.SurfaceTexture) {
