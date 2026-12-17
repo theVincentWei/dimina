@@ -141,6 +141,94 @@ class NativeCameraComponent(
     private var previewRotationDegrees: Int = 0
     private var previewCropRect: android.graphics.Rect? = null
 
+    // ------------------------------------------------------------------
+    // 调试桩：内容可控的假相机流（debug.dimina.cameraStub=1）
+    // ------------------------------------------------------------------
+
+    private fun cameraStubEnabled(): Boolean = try {
+        // SystemProperties 是隐藏 API，反射读；任何失败都当关（桩只在显式打开时生效）
+        val sp = Class.forName("android.os.SystemProperties")
+        (sp.getMethod("getInt", String::class.java, Int::class.javaPrimitiveType)
+            .invoke(null, "debug.dimina.cameraStub", 0) as Int) == 1
+    } catch (e: Throwable) {
+        false
+    }
+
+    private val stubRunnable = object : Runnable {
+        override fun run() {
+            if (released || !cameraStubEnabled()) return
+            drawStubFrame()
+            mainHandler.postDelayed(this, 33L)
+        }
+    }
+
+    private fun stubRenderLoop() {
+        mainHandler.removeCallbacks(stubRunnable)
+        mainHandler.post(stubRunnable)
+    }
+
+    /**
+     * 画一帧桩画面到预览 SurfaceTexture。**按传感器原始方向画**（横向 1600x1200），
+     * 图内文字是"躺着"的——正确的话经 transform 旋转 90° 后在屏幕上应该读得正。
+     * 标记设计（一眼判旋转对错）：
+     *   - 大字「TOP」在 buffer 右侧 → 旋转 90° 后应出现在屏幕**顶部**且字是正的
+     *   - 四角色块：buffer 左上红 / 右上绿 / 右下蓝 / 左下黄
+     *     正确旋转 90° 后屏幕应为：左上绿 / 右上蓝 / 右下黄 / 左下红
+     *   - 红色对角线从 buffer 左上到右下 → 旋转后应从屏幕右上到左下
+     */
+    private fun drawStubFrame() {
+        if (!previewTexture.isAvailable) return
+        val st = previewTexture.surfaceTexture ?: return
+        val bw = previewResolution?.width ?: 1600
+        val bh = previewResolution?.height ?: 1200
+        st.setDefaultBufferSize(bw, bh)
+        // lockCanvas 是 Surface 的能力，包一层 Surface 往同一个 SurfaceTexture 画
+        val surface = android.view.Surface(st)
+        try {
+            // 必须走硬件 canvas（API 26+）：lockCanvas 软件路径不应用 TextureView transform
+            // 也不触发 onSurfaceTextureUpdated，用它画桩验不出旋转/缩放（2026-12-17 实锤）。
+            val canvas = if (android.os.Build.VERSION.SDK_INT >= 26) {
+                surface.lockHardwareCanvas()
+            } else {
+                surface.lockCanvas(null)
+            } ?: run { surface.release(); return }
+            try {
+                canvas.drawColor(android.graphics.Color.rgb(30, 30, 30))
+                val w = canvas.width.toFloat()
+                val h = canvas.height.toFloat()
+                // 四角色块（buffer 坐标系）
+                val s = 160f
+                val p = android.graphics.Paint()
+                p.color = android.graphics.Color.RED; canvas.drawRect(0f, 0f, s, s, p)          // buffer 左上
+                p.color = android.graphics.Color.GREEN; canvas.drawRect(w - s, 0f, w, s, p)       // buffer 右上
+                p.color = android.graphics.Color.BLUE; canvas.drawRect(w - s, h - s, w, h, p)     // buffer 右下
+                p.color = android.graphics.Color.YELLOW; canvas.drawRect(0f, h - s, s, h, p)      // buffer 左下
+                // 红色对角线
+                p.color = android.graphics.Color.RED; p.strokeWidth = 12f
+                canvas.drawLine(0f, 0f, w, h, p)
+                // 绿色边框标出 buffer 边界（验缩放是否满宽：边框应贴容器边）
+                p.style = android.graphics.Paint.Style.STROKE; p.strokeWidth = 16f
+                p.color = android.graphics.Color.GREEN
+                canvas.drawRect(8f, 8f, w - 8f, h - 8f, p)
+                // 大字 TOP 在 buffer 右侧中部（旋转 90° 后到屏幕顶部）
+                val tp = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                    color = android.graphics.Color.WHITE; textSize = 220f; textAlign = android.graphics.Paint.Align.CENTER
+                }
+                canvas.save()
+                canvas.rotate(90f, w * 0.72f, h * 0.5f) // 文字在 buffer 里先转 90°，经 transform 再转 90° = 屏幕上正向
+                canvas.drawText("TOP", w * 0.72f, h * 0.5f + 70f, tp)
+                canvas.restore()
+                canvas.drawText("L", 120f, h * 0.5f, tp)   // buffer 左边
+                canvas.drawText("R", w - 120f, h * 0.5f, tp) // buffer 右边
+            } finally {
+                surface.unlockCanvasAndPost(canvas)
+                surface.release()
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("CameraTransform", "stub draw failed: ${e.message}")
+        }
+    }
+
     /**
      * centerCrop→FILL_CENTER（max 缩放居中裁切）/ fit→FIT_CENTER（min 缩放居中）。
      *
@@ -152,6 +240,22 @@ class NativeCameraComponent(
      * 真机 P0 教训（2026-12-17）：之前直接拿 sensor 原始 1600×1200 算 scale 且 setTransform
      * 整个替换，竖屏下画面只占 75% 宽、检测框整体飘位——根因是没处理 90° 旋转。
      */
+    /**
+     * 预览变换——只用 TextureView.setTransform（buffer 像素 → View 坐标），一步完成旋转+cover。
+     *
+     * 为什么不用 View 级 rotation/scale（2026-12-17 桩画面实锤）：TextureView 内容通过
+     * SurfaceTexture 独立合成，View 级 rotation/scaleX/Y 只影响 View 的框、不变换内容
+     * （属性读回全对、像素探针证明内容原始方向、屏幕截图不转）。
+     *
+     * 为什么之前 setTransform「看起来不生效」：那时桩没调 applyPreviewTransform（桩不走
+     * CameraX surfaceProvider），验的是无 transform 画面——假结论。桩修好后 setTransform
+     * 是正确路径（CameraX 官方 PreviewTransformation 也是算矩阵给 TextureView）。
+     *
+     * 算法（setPolyToPoly 四角映射，旋转在映射里完成）：
+     *   ① 旋转后有效尺寸 ew×eh（90/270 时 crop 宽高互换）
+     *   ② cover：scale = max(vw/ew, vh/eh)，居中矩形 dw×dh @(dx,dy)
+     *   ③ crop 四角 → 旋转后对应的目标四角
+     */
     private fun applyPreviewTransform() {
         if (!previewTexture.isAvailable) return
         val size = previewResolution ?: return
@@ -160,7 +264,6 @@ class NativeCameraComponent(
         if (vw <= 0f || vh <= 0f) return
         val crop = previewCropRect ?: android.graphics.Rect(0, 0, size.width, size.height)
         val swap = previewRotationDegrees == 90 || previewRotationDegrees == 270
-        // 旋转后画面在 View 上的有效尺寸
         val ew = if (swap) crop.height().toFloat() else crop.width().toFloat()
         val eh = if (swap) crop.width().toFloat() else crop.height().toFloat()
         val scale = if (centerCrop) maxOf(vw / ew, vh / eh) else minOf(vw / ew, vh / eh)
@@ -168,25 +271,39 @@ class NativeCameraComponent(
         val dh = eh * scale
         val dx = (vw - dw) / 2f
         val dy = (vh - dh) / 2f
-        // 源：cropRect 四角（buffer 坐标）；目标：View 内居中矩形，按旋转角排列角点
+        // cropRect 四角（buffer 像素）：左上、右上、右下、左下
         val src = floatArrayOf(
             crop.left.toFloat(), crop.top.toFloat(),
             crop.right.toFloat(), crop.top.toFloat(),
             crop.right.toFloat(), crop.bottom.toFloat(),
             crop.left.toFloat(), crop.bottom.toFloat(),
         )
-        // 目标四角：未旋转时 (dx,dy)(dx+dw,dy)(dx+dw,dy+dh)(dx,dy+dh)；
-        // 旋转 90° 时源的第一角（buffer 左上）落到 View 的右上，依次顺时针排列。
+        // 目标四角：按旋转角重排（90° 顺时针：buffer 左上→屏幕右上，依次）
         val dst = when (previewRotationDegrees) {
             90 -> floatArrayOf(dx + dw, dy, dx + dw, dy + dh, dx, dy + dh, dx, dy)
             180 -> floatArrayOf(dx + dw, dy + dh, dx, dy + dh, dx, dy, dx + dw, dy)
             270 -> floatArrayOf(dx, dy + dh, dx, dy, dx + dw, dy, dx + dw, dy + dh)
             else -> floatArrayOf(dx, dy, dx + dw, dy, dx + dw, dy + dh, dx, dy + dh)
         }
-        val matrix = android.graphics.Matrix()
-        matrix.setPolyToPoly(src, 0, dst, 0, 4)
-        android.util.Log.i("CameraTransform", "buf=${size.width}x${size.height} crop=${crop} rot=$previewRotationDegrees eff=${ew.toInt()}x${eh.toInt()} view=${previewTexture.width}x${previewTexture.height} scale=$scale")
-        previewTexture.setTransform(matrix)
+        val m = android.graphics.Matrix()
+        m.setPolyToPoly(src, 0, dst, 0, 4)
+        previewTexture.setTransform(m)
+        // View 级变换清零（之前实验残留，必须归零否则叠加）
+        previewTexture.rotation = 0f
+        previewTexture.scaleX = 1f
+        previewTexture.scaleY = 1f
+        android.util.Log.i("CameraTransform", "buf=${size.width}x${size.height} rot=$previewRotationDegrees eff=${ew.toInt()}x${eh.toInt()} view=${previewTexture.width}x${previewTexture.height} scale=$scale")
+        previewTexture.post {
+            val bmp = previewTexture.getBitmap(540, 405) ?: return@post
+            fun px(x: Int, y: Int): String { val c = bmp.getPixel(x, y); return when {
+                android.graphics.Color.red(c) > 180 && android.graphics.Color.green(c) < 100 -> "红"
+                android.graphics.Color.green(c) > 180 && android.graphics.Color.red(c) < 100 -> "绿"
+                android.graphics.Color.blue(c) > 180 && android.graphics.Color.red(c) < 100 -> "蓝"
+                android.graphics.Color.red(c) > 180 && android.graphics.Color.green(c) > 180 -> "黄"
+                else -> "深" } }
+            val s = 30
+            android.util.Log.i("CameraTransform", "probe 左上=${px(s, s)} 右上=${px(bmp.width - s, s)} 右下=${px(bmp.width - s, bmp.height - s)} 左下=${px(s, bmp.height - s)} | 应为 绿/蓝/黄/红")
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -363,6 +480,26 @@ class NativeCameraComponent(
 
     private fun ensureBound() {
         if (bindStarted || camera != null) return
+        // 调试桩（adb shell setprop debug.dimina.cameraStub 1）：不绑真相机，直接往预览
+        // SurfaceTexture 画带方向标记的测试图，用来肉眼验证 transform 的旋转/缩放/居中——
+        // 镜头盖着全黑时根本验不出方向，必须用内容可控的桩（2026-12-17 用户点破）。
+        // 桩模拟真机形态：buffer 横向 1600x1200 + 旋转 90°，与真实后摄一致。
+        if (cameraStubEnabled()) {
+            bindStarted = false
+            camera = null
+            previewResolution = android.util.Size(1600, 1200)
+            previewRotationDegrees = 90
+            previewCropRect = android.graphics.Rect(0, 0, 1600, 1200)
+            stubRenderLoop()
+            // 桩不经过 CameraX 的 surfaceProvider → provideSurface → applyPreviewTransform，
+            // 必须在这里手动应用（等 View 布局好），否则桩画面是「无 transform」的——
+            // 之前几轮拿它验 transform 全是假结论（2026-12-17 实锤）。
+            mainHandler.post { applyPreviewTransform() }
+            stopped = false
+            boundOnce = true
+            mainHandler.post { reportInitIfNeeded(force = true) }
+            return
+        }
         bindStarted = true
         val future = ProcessCameraProvider.getInstance(context.applicationContext)
         future.addListener({
