@@ -142,12 +142,16 @@ class NativeCameraComponent(
                 info.rotationDegrees
             }
             listenerRot = "${info.rotationDegrees}${if (info.hasCameraTransform()) "/ht" else ""}->${remaining}"
-            android.util.Log.i(
+            android.util.Log.d(
                 TAG_TRANSFORM,
                 "listenerRot=${info.rotationDegrees} hasCameraTransform=${info.hasCameraTransform()} " +
                     "target=${info.targetRotation} remaining=$remaining crop=${info.cropRect}",
             )
             previewRotationDegrees = remaining
+            // 摄像头自带变换 + 传感器原始方向为 90/270 ⇒ buffer 里装的是「正立竖幅画面压进横幅」，
+            // applyPreviewTransform 据此按真实宽高还原比例。
+            val sensor0 = camera?.cameraInfo?.getSensorRotationDegrees(android.view.Surface.ROTATION_0)
+            previewHalRotated = info.hasCameraTransform() && (sensor0 == 90 || sensor0 == 270)
             previewCropRect = info.cropRect
             applyPreviewTransform()
         }
@@ -157,6 +161,9 @@ class NativeCameraComponent(
     }
 
     private var transformationInfoReceived = false
+
+    /** 摄像头已把传感器帧转正（hasCameraTransform 且传感器原始方向 90/270）：buffer 是压缩进横幅的竖幅画面。 */
+    private var previewHalRotated = false
 
     private fun surfaceRotationToDegrees(rotation: Int): Int = when (rotation) {
         android.view.Surface.ROTATION_90 -> 90
@@ -379,13 +386,13 @@ class NativeCameraComponent(
      * 当源点，等于把画面多缩一轮 view/buffer（0.675）：真机画面只剩右侧 729px 宽、
      * 左侧 350px 黑边——与截图逐像素吻合。
      *
-     * 算法对标 CameraX PreviewView.PreviewTransformation.getSurfaceToPreviewViewMatrix：
-     *   ① 旋转后有效尺寸 ew×eh（90/270 时 crop 宽高互换）
-     *   ② cover：scale = max(vw/ew, vh/eh)，居中矩形 dw×dh @(dx,dy)；fit 取 min
-     *   ③ crop 四角（拉伸后坐标）→ 按 rotationDegrees 顺时针重排的目标四角，
-     *      setPolyToPoly 一次完成旋转+缩放+平移（纯仿射，四点映射无歧义）
+     * 算法（矩阵逐步合成，对标 CameraX PreviewView 的 view 级非均匀缩放 + TextureView 校正旋转）：
+     *   ① 画面真实尺寸 T：摄像头自带变换时 = 宽高互换的 buffer（竖幅画面压进横幅 buffer，
+     *      非均匀还原比例），否则 = buffer 本身
+     *   ② 按剩余旋转角 R（hasCameraTransform → -targetRotation；否则 rotationDegrees）旋转
+     *   ③ 对旋转后的画面做 cover/fit 居中
+     *   坐标系是「buffer 已被拉伸到 View 尺寸」的 View 坐标系，先 setScale(T/vw, T/vh) 换回真实尺寸。
      *
-     * rotationDegrees 是 CameraX TransformationInfo 给的「顺时针转多少度画面正立」。
      * 验证尺子：真机截图 / 桩画面截图。**TextureView.getBitmap 不含 transform**
      * （走 layer.copyInto，永远是 buffer 原始方向），不能用它判断旋转对错。
      */
@@ -396,37 +403,27 @@ class NativeCameraComponent(
         val vw = previewTexture.width.toFloat()
         val vh = previewTexture.height.toFloat()
         if (vw <= 0f || vh <= 0f) return
-        val crop = previewCropRect ?: android.graphics.Rect(0, 0, size.width, size.height)
-        val swap = previewRotationDegrees == 90 || previewRotationDegrees == 270
-        val ew = if (swap) crop.height().toFloat() else crop.width().toFloat()
-        val eh = if (swap) crop.width().toFloat() else crop.height().toFloat()
-        val scale = if (centerCrop) maxOf(vw / ew, vh / eh) else minOf(vw / ew, vh / eh)
-        val dw = ew * scale
-        val dh = eh * scale
-        val dx = (vw - dw) / 2f
-        val dy = (vh - dh) / 2f
-        // buffer → View 的预拉伸比：源四角必须先换到「拉伸后」的 View 坐标系
-        val sx = vw / size.width.toFloat()
-        val sy = vh / size.height.toFloat()
-        // cropRect 四角（拉伸后坐标）：左上、右上、右下、左下
-        val src = floatArrayOf(
-            crop.left * sx, crop.top * sy,
-            crop.right * sx, crop.top * sy,
-            crop.right * sx, crop.bottom * sy,
-            crop.left * sx, crop.bottom * sy,
-        )
-        // 目标四角：按 rotationDegrees 顺时针重排（90°：buffer 左上→屏幕右上，右上→右下，依次）。
-        // （2026-12-17 真机实拍闭环：曾对调成逆时针，用户杯子横躺，撤回；dumpsys「后摄
-        // Orientation:90 = 顺时针」与 CameraX PreviewTransformation.postRotate 正角度=顺时针
-        // 一致，桩截图（TOP 字在顶、绿框贴左右缘）与用户实物实拍均以此为准。）
-        val dst = when (previewRotationDegrees) {
-            90 -> floatArrayOf(dx + dw, dy, dx + dw, dy + dh, dx, dy + dh, dx, dy)
-            180 -> floatArrayOf(dx + dw, dy + dh, dx, dy + dh, dx, dy, dx + dw, dy)
-            270 -> floatArrayOf(dx, dy + dh, dx, dy, dx + dw, dy, dx + dw, dy + dh)
-            else -> floatArrayOf(dx, dy, dx + dw, dy, dx + dw, dy + dh, dx, dy + dh)
-        }
+        // 画面「真实」尺寸 T：摄像头自带变换（HAL/CameraX 已把传感器帧转正）时，横幅 buffer 里
+        // 装的是**竖幅画面被非均匀压进横幅**（1200×1600 → 1600×1200），必须按 T 还原比例，
+        // 否则画面被压扁（2026-12-17 vivo V2458A 用户实拍：方向正了但比例不对）。
+        // 普通机器/桩：T 就是 buffer 尺寸本身。
+        val tw = if (previewHalRotated) size.height.toFloat() else size.width.toFloat()
+        val th = if (previewHalRotated) size.width.toFloat() else size.height.toFloat()
+        val remaining = previewRotationDegrees
+        val swap = remaining == 90 || remaining == 270
+        val dw = if (swap) th else tw
+        val dh = if (swap) tw else th
+        val scale = if (centerCrop) maxOf(vw / dw, vh / dh) else minOf(vw / dw, vh / dh)
+        // 矩阵逐步合成（对标 CameraX PreviewView：view 级非均匀缩放还原比例 + TextureView
+        // 校正矩阵做剩余旋转；坐标系是「buffer 已被拉伸到 View 尺寸」的 View 坐标系）：
+        //   ① View 预拉伸 → 画面真实尺寸 T（含反压缩）② 中心移到原点 ③ 剩余旋转（顺时针）
+        //   ④ cover/fit 缩放 ⑤ 居中回 View
         val m = android.graphics.Matrix()
-        m.setPolyToPoly(src, 0, dst, 0, 4)
+        m.setScale(tw / vw, th / vh)
+        m.postTranslate(-tw / 2f, -th / 2f)
+        m.postRotate(remaining.toFloat())
+        m.postScale(scale, scale)
+        m.postTranslate(vw / 2f, vh / 2f)
         previewTexture.setTransform(m)
         lastAppliedRot = previewRotationDegrees
         // View 级变换清零（之前实验残留，必须归零否则叠加）
@@ -435,10 +432,9 @@ class NativeCameraComponent(
         previewTexture.scaleY = 1f
         android.util.Log.d(
             TAG_TRANSFORM,
-            "buf=${size.width}x${size.height} crop=${crop.left},${crop.top},${crop.right},${crop.bottom} " +
-                "rot=$previewRotationDegrees eff=${ew.toInt()}x${eh.toInt()} " +
-                "view=${previewTexture.width}x${previewTexture.height} scale=$scale " +
-                "dst=${dx.toInt()},${dy.toInt()}-${(dx + dw).toInt()},${(dy + dh).toInt()} ${if (centerCrop) "cover" else "fit"}",
+            "buf=${size.width}x${size.height} halRotated=$previewHalRotated true=${tw.toInt()}x${th.toInt()} " +
+                "rot=$remaining eff=${dw.toInt()}x${dh.toInt()} view=${previewTexture.width}x${previewTexture.height} " +
+                "scale=$scale ${if (centerCrop) "cover" else "fit"}",
         )
     }
 
@@ -644,6 +640,7 @@ class NativeCameraComponent(
                 else -> 90
             }
             previewCropRect = android.graphics.Rect(0, 0, 1600, 1200)
+            previewHalRotated = false // 桩画的是未旋转的原始帧
             stubRenderLoop()
             // 桩不经过 CameraX 的 surfaceProvider → provideSurface → applyPreviewTransform，
             // 必须在这里手动应用（等 View 布局好），否则桩画面是「无 transform」的——
@@ -697,12 +694,13 @@ class NativeCameraComponent(
                 // HAL 自带变换的机器（vivo V2458A）listener 给的才是对的，cameraInfo 值会多转 90°。
                 // 换摄重绑时清掉上一颗摄头的 cropRect，避免用旧裁切区算 transform。
                 previewCropRect = null
+                previewHalRotated = false
                 transformationInfoReceived = false
                 mainHandler.postDelayed({
                     if (!released && camera != null && !transformationInfoReceived) {
                         previewRotationDegrees = camera!!.cameraInfo.getSensorRotationDegrees(rotation)
                         fallbackRot = previewRotationDegrees
-                        android.util.Log.i(TAG_TRANSFORM, "fallbackRot=$previewRotationDegrees displayRot=$rotation")
+                        android.util.Log.d(TAG_TRANSFORM, "fallbackRot=$previewRotationDegrees displayRot=$rotation")
                         applyPreviewTransform()
                     }
                 }, TRANSFORM_FALLBACK_MS)
@@ -1002,7 +1000,7 @@ class NativeCameraComponent(
         private const val TAG_TRANSFORM = "CameraTransform"
 
         /** 诊断角标开关：用户设备方向定案后置 false（或删掉诊断段）。 */
-        private const val SHOW_TRANSFORM_DIAG = true
+        private const val SHOW_TRANSFORM_DIAG = false
         const val CAMERA_TYPE = "native/camera"
 
         /** 组件 mount 使用的 Android 权限（与 objdetect live 共用 CAMERA 权限声明）。 */
